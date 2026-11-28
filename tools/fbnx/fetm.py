@@ -31,7 +31,8 @@ class R:
 
 class Mod:
     def __init__(self, path):
-        self.d = d = open(path, "rb").read()
+        import mmap   # mapped, not read: FC 26 face packs pass 1 GB
+        with open(path, "rb") as f: self.d = d = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         if d[:4] != b"FETM": raise ValueError(f"{path}: not a FETM .fifamod")
         self.version = d[4]   # 3: FC 27; 2: FC 26 (5 zero bytes instead of 6 around the data base, no "extra" bundle list after the ebx)
         r = R(d, 5)
@@ -50,7 +51,7 @@ class Mod:
         z = 6 if self.version >= 3 else 5
         self.base, self.size = struct.unpack_from("<II", d, end + 8 + z)
         if self.size != len(d): raise ValueError(f"{path}: size field {self.size} for {len(d)} bytes")
-        r.p = end + 16 + 2 * z
+        r.p = end + 16 + 2 * z - (0 if self.version >= 3 else 1)   # v2: 5 zero bytes before the data base, 4 after
         self.bundles = []
         for _ in range(r.count()):
             self.bundles.append({"name": r.raw(r.u8()).decode(), "hash": r.raw(8).hex(), "handler": r.raw(4).hex()})
@@ -87,6 +88,13 @@ class Mod:
 
     def _chunk(self, r):
         c = {"id": r.raw(16).hex(), "sha1": r.raw(20).hex(), "flags": r.u8()}
+        if self.version < 3:   # FC 26: u8, off, stored, size, (0x20) 8 bytes, (0x80) bundles, (0x02) legacy file, (0x04) handler
+            f = c["flags"]; c["u8"] = r.u8(); c["off"] = r.vi(); c["stored"] = r.vi(); c["size"] = r.vi()
+            if f & 0x20: c["x"] = r.raw(8).hex()
+            c["bundles"] = self._bundles(r) if f & 0x80 else []
+            if f & 0x02: c["legacy_hash"] = r.raw(8).hex(); c["legacy"] = r.s7()
+            if f & 0x04: c["handler"] = r.raw(4).hex()
+            return c
         c["first_mip"] = r.vi() if c["flags"] & 0x80 else None
         if not c["flags"] & 0x20:   # a modified chunk: u8, then (0x10) its data, else two varints (data shared with another entry?)
             c["u8"] = r.u8(); c["bundles"] = []
