@@ -108,7 +108,8 @@ class Mod:
         """an entry's bytes (decoded)"""
         import fbblocks
         b, _ = fbblocks.decode(self.d, self.base + e["off"], e["stored"])
-        if len(b) != e["size"]: raise ValueError(f"{e.get('name', e.get('id'))}: {len(b)} bytes for {e['size']}")
+        # a texture chunk with a range (flag 0x08): its size counts from the first kept mip, the data holds the whole chain
+        if len(b) != e["size"] and len(b) != e["size"] + e.get("range_start", 0): raise ValueError(f"{e.get('name', e.get('id'))}: {len(b)} bytes for {e['size']}")
         return b
 
 

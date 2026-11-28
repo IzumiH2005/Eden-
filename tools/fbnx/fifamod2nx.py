@@ -94,10 +94,11 @@ def main():
         k = item_key.get((kind, name.lower()))
         return fbblocks.decode(z.read(k))[0] if k else None
     rows = [l.split("\t") for l in z.read("items.tsv").decode().splitlines()]
-    where, rtype = {}, {}
+    where, rtype, chunk_len = {}, {}, {}
     for r in rows:
         where.setdefault((r[2], r[3].lower()), set()).add((r[0], int(r[1])))
         if r[2] == "res": rtype[r[3].lower()] = r[5]
+        elif r[2] == "chunk": chunk_len[r[3].lower()] = int(r[4])
 
     # what each mod changes, later mods over earlier ones
     chunk_ops, ebx_ops, report = {}, {}, []   # GUID -> data; name -> data; (mod, kind, name, what)
@@ -114,8 +115,16 @@ def main():
             nx = tex_header(game_item("res", n)); pch = tex_header(mod.data(e)); used_chunks.add(pch["chunk"])
             ch = mod.chunk_by_id.get(pch["chunk"])
             if ch is None or "off" not in ch: report.append((t, "res", n, "le mod n'a pas les données de la texture")); continue
-            try: chunk_ops[nx["chunk"]] = (convert_texture(pch, mod.data(ch), nx), n)
+            try: data = convert_texture(pch, mod.data(ch), nx)
             except Skip as x: report.append((t, "res", n, f"texture non convertie : {x}")); continue
+            # some Switch chunks start at a later mip (the game dropped the first ones): keep the same levels
+            want_len = chunk_len.get(nx["chunk"], len(data))
+            if want_len != len(data):
+                cut = [sum(nx["mip_sizes"][:j]) for j in range(nx["mips"])]
+                if len(data) - want_len not in cut:
+                    report.append((t, "res", n, f"texture non convertie : chunk du jeu {want_len} octets, reconstruit {len(data)}")); continue
+                data = data[len(data) - want_len:]
+            chunk_ops[nx["chunk"]] = (data, n)
             report.append((t, "res", n, f"texture {nx['w']}x{nx['h']} ok"))
         for c in mod.chunks:
             if c["id"] in used_chunks: continue
