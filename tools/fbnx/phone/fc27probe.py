@@ -307,9 +307,26 @@ def guids_in(d, known):
         elif w[::-1] in known: out.setdefault(w[::-1], i)
     return list(out)
 
+def rss():
+    """this process's resident memory in MiB (Linux), or -1"""
+    try:
+        with open("/proc/self/status") as f:
+            for l in f:
+                if l.startswith("VmRSS:"): return int(l.split()[1]) >> 10
+    except OSError: pass
+    return -1
+
 def cmd_kit(src, out):
-    import concurrent.futures, time, collections
+    """Memory stays low (a phone's low-memory killer ends the process without a word): the decoded legacy files go to a folder beside the kit, not to RAM,
+    the reads in flight are held under READ_CAP bytes, and a span above BIG is copied in pieces"""
+    import concurrent.futures, time, collections, shutil
     t0 = time.time(); idx = os.path.join(out, "index.tsv.gz")
+    READ_CAP, BIG, PIECE = 64 << 20, 8 << 20, 4 << 20
+    legdir = os.path.join(out, "kit-legacy"); shutil.rmtree(legdir, ignore_errors=True); os.makedirs(legdir)
+    def keep(name, d):   # a decoded legacy file, on disk until it goes in the zip
+        fn = os.path.join(legdir, f"{len(leg_files)}.bin")
+        with open(fn, "wb") as f: f.write(d)
+        leg_files[name] = fn
     if not os.path.isfile(idx) or not os.path.isfile(os.path.join(out, "tables.zip")):
         print("no index.tsv.gz yet: reading the game's archives first", flush=True); cmd_all(src, out)
     chunks = install_chunks(src); cas_names, cas_ix = [], {}
@@ -352,15 +369,19 @@ def cmd_kit(src, out):
             try: blocks(fetch(cas, off, size)); ok += 1
             except Exception: pass
         print(f"ooz: {ok} / {min(50, len(collectors))} collectors decode", flush=True)
-        level, seen, tot = [], set(), 0
-        for name, cas, off, size in collectors:
+        level, seen, tot = collections.deque(), set(), 0; tick = [0.0]
+        def lnote(i, n):   # the legacy step's progress (its total grows as manifests name more chunks)
+            if time.time() - tick[0] > 2: tick[0] = time.time(); print(f"progress {i} {max(n, 1)} legacy", flush=True)
+        for ci_, (name, cas, off, size) in enumerate(collectors):
+            lnote(ci_, len(collectors))
             try: d = blocks(fetch(cas, off, size))
             except Exception as e: print(f"{name} ({cas} @{off}): {e}", flush=True); continue
-            if d: leg_files[f"legacy/ebx/{name.replace('/', '~')}~{off}.ebx"] = d
+            if d: keep(f"legacy/ebx/{name.replace('/', '~')}~{off}.ebx", d)
             for g in guids_in(d, G):
                 if g not in seen: seen.add(g); level.append((g, 1, name))
+        n_done = 0
         while level:
-            g, lv, parent = level.pop(0)
+            g, lv, parent = level.popleft(); n_done += 1; lnote(n_done, n_done + len(level))
             cas, off, size = G[g]
             if size > 256 << 20 or tot + size > cap: leg_rows.append((g.hex(), lv, parent, cas, off, size, "skipped (size)")); continue
             tot += size; key = ci(cas) << 74 | off << 34 | size << 2 | 3; spans.append(key); ref[key] = g.hex()
@@ -370,12 +391,15 @@ def cmd_kit(src, out):
                     d = blocks(fetch(cas, off, size), want=32 << 20)
                     note = f"decoded {len(d)}"
                     if len(d) <= 16 << 20:
-                        leg_files[f"legacy/chunk/{g.hex()}.bin"] = d
+                        keep(f"legacy/chunk/{g.hex()}.bin", d)
                         for g2 in guids_in(d, G):
                             if g2 not in seen: seen.add(g2); level.append((g2, 2, g.hex()))
                 except Exception as e: note = f"not decoded: {e}"
             leg_rows.append((g.hex(), lv, parent, cas, off, size, note))
+            d = None
         print(f"legacy: {len(collectors)} collectors, {sum(1 for r in leg_rows if r[1] == 1)} manifests, {sum(1 for r in leg_rows if r[1] == 2)} file chunks, {tot >> 20} MiB", flush=True)
+    G = collectors = seen_col = None; d = None
+    print(f"memory: {rss()} MiB", flush=True)
     spans.sort()
     uniq, last = [], None
     for s in spans:
@@ -384,12 +408,15 @@ def cmd_kit(src, out):
     for s in spans: stat[KIND[s & 3]] += (s >> 2) & 0xFFFFFFFF
     print("kit: " + ", ".join(f"{k} {v >> 20} MiB" for k, v in stat.items()), flush=True)
     print(f"progress 0 {total} kit", flush=True)
-    batches, cur, cur_n = [], [], 0   # reading jobs: runs of one cas file, about 16 MiB each
+    batches, cur, cur_n = [], [], 0   # reading jobs: runs of one cas file, about 8 MiB each; a span above BIG is a job of its own
     for s in spans:
-        if cur and (cur[0] >> 74 != s >> 74 or cur_n > 16 << 20): batches.append(cur); cur, cur_n = [], 0
-        cur.append(s); cur_n += (s >> 2) & 0xFFFFFFFF
+        n = (s >> 2) & 0xFFFFFFFF
+        if cur and (cur[0] >> 74 != s >> 74 or cur_n + n > BIG or n > BIG): batches.append(cur); cur, cur_n = [], 0
+        cur.append(s); cur_n += n
     if cur: batches.append(cur)
+    def size_of(batch): return sum((s >> 2) & 0xFFFFFFFF for s in batch)
     def read(batch):
+        if len(batch) == 1 and (batch[0] >> 2) & 0xFFFFFFFF > BIG: return batch, None   # copied in pieces by the writer
         out = []
         with src.open(cas_names[batch[0] >> 74]) as f:
             for s in batch:
@@ -400,28 +427,48 @@ def cmd_kit(src, out):
     with zipfile.ZipFile(zp, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
         with z.open("spans.bin", "w", force_zip64=True) as w, gzip.open(tsv, "wt") as t, concurrent.futures.ThreadPoolExecutor(workers) as ex:
             t.write("kind\tcas\toffset\tstored\tpos\tref\n")
-            pend = collections.deque(); it = iter(batches)
+            pend = collections.deque(); it = iter(batches); held = [0]; last_note = [0.0, time.time()]
             def fill():
-                while len(pend) < 2 * workers:
+                while len(pend) < 2 * workers and (not pend or held[0] < READ_CAP):
                     b = next(it, None)
                     if b is None: return
-                    pend.append(ex.submit(read, b))
+                    n = size_of(b) if not (len(b) == 1 and size_of(b) > BIG) else 0
+                    held[0] += n; pend.append((n, ex.submit(read, b)))
+            def note(force=False):
+                if force or time.time() - last_note[0] > 2:
+                    last_note[0] = time.time(); print(f"progress {done} {total} kit", flush=True)
+                    if last_note[0] - last_note[1] > 60: last_note[1] = last_note[0]; print(f"memory: {rss()} MiB, {pos >> 20} MiB written", flush=True)
             fill()
             while pend:
-                batch, datas = pend.popleft().result(); fill()
-                for s, b in zip(batch, datas):
-                    w.write(b)
-                    t.write(f"{KIND[s & 3]}\t{cas_names[s >> 74]}\t{(s >> 34) & 0xFFFFFFFFFF}\t{len(b)}\t{pos}\t{ref.get(s, '')}\n"); pos += len(b)
-                done += len(batch)
-                print(f"progress {done} {total} kit", flush=True)
+                n, fut = pend.popleft(); batch, datas = fut.result(); held[0] -= n; fill()
+                if datas is None:   # one big span, in pieces
+                    s = batch[0]; size = (s >> 2) & 0xFFFFFFFF; got = 0
+                    with src.open(cas_names[s >> 74]) as f:
+                        f.seek((s >> 34) & 0xFFFFFFFFFF)
+                        while got < size:
+                            b = f.read(min(PIECE, size - got))
+                            if not b: break
+                            w.write(b); got += len(b); note()
+                    t.write(f"{KIND[s & 3]}\t{cas_names[s >> 74]}\t{(s >> 34) & 0xFFFFFFFFFF}\t{got}\t{pos}\t{ref.get(s, '')}\n"); pos += got
+                else:
+                    for s, b in zip(batch, datas):
+                        w.write(b)
+                        t.write(f"{KIND[s & 3]}\t{cas_names[s >> 74]}\t{(s >> 34) & 0xFFFFFFFFFF}\t{len(b)}\t{pos}\t{ref.get(s, '')}\n"); pos += len(b)
+                datas = None
+                done += len(batch); note()
+            note(True)
         z.write(tsv, "spans.tsv.gz"); os.remove(tsv)
         z.write(os.path.join(out, "tables.zip"), "tables.zip"); z.write(idx, "index.tsv.gz")
         z.writestr("legacy.tsv", "guid\tlevel\tparent\tcas\toffset\tstored\tnote\n" + "".join("\t".join(map(str, r)) + "\n" for r in leg_rows))
-        for n, d in leg_files.items(): z.writestr(n, d, zipfile.ZIP_DEFLATED)
+        for n, fn in leg_files.items(): z.write(fn, n, zipfile.ZIP_DEFLATED)
+        shutil.rmtree(legdir, ignore_errors=True)
+        print(f"{len(leg_files)} legacy files", flush=True)
         nf = 0
         for rel, size, _ in src.files():
             if (rel.startswith("Data/") or rel.startswith("Patch/")) and not rel.endswith((".cas", ".toc")) and size <= 64 << 20:
-                z.writestr(f"files/{rel}", src.read(rel), zipfile.ZIP_DEFLATED); nf += 1
+                zi = zipfile.ZipInfo(f"files/{rel}", time.localtime()[:6]); zi.compress_type = zipfile.ZIP_DEFLATED
+                with src.open(rel) as f, z.open(zi, "w") as o: shutil.copyfileobj(f, o, PIECE)
+                nf += 1
         z.writestr("README.txt", f"""Kit de modding Peanuts Nova ({src.desc})
 fc27probe kit, {time.strftime('%Y-%m-%d %H:%M')}
 

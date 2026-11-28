@@ -73,6 +73,11 @@ visages de ViP3eR (`tools/fbnx/facepack2nx.py`) ; `Download/PeanutsNova-modding/
 venir. Tous les EBX, les ressources légères, le manifeste de chaque bundle, les fichiers legacy et leurs collecteurs
 (décodés par libooz.so, dans l'APK), les tables et l'index, dans `Download/PeanutsNova-modding/<titre>-kit-<date>.zip`
 (environ 1 à 1,5 Go). À refaire seulement après une mise à jour du jeu ; `tools/fbnx/fbkit.py` le lit sur le PC.
+Le kit tient en environ 400 Mo de mémoire : les fichiers legacy décodés attendent sur le disque, les lectures sont
+plafonnées, et une ligne de progression sort toutes les 2 s. Si Android arrête le moteur en route, l'application le
+voit (plus de processus `:pack`), donne la raison qu'Android a enregistrée et copie le journal dans
+`Download/PeanutsNova-modding/<journal>-<date>-arret.log` (patch 0007). La ligne « Low disk space » de la fiche du jeu,
+héritée du Build de Peanuts Native, a été retirée.
 
 ## Installer et récupérer ses jeux
 

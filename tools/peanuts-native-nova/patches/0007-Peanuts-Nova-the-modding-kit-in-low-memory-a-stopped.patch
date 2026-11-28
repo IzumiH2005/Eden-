@@ -1,0 +1,345 @@
+From b1485fed3dddd596f91ddec49856b631ab0a1663 Mon Sep 17 00:00:00 2001
+From: nova <nova@localhost>
+Date: Sat, 28 Nov 2026 23:20:01 +0000
+Subject: [PATCH 7/7] Peanuts Nova: the modding kit in low memory, a stopped
+ engine told
+
+The kit kept every decoded legacy file in memory (up to 2 GB) and read large
+spans whole: on the phone Android killed the :pack process without a word and
+the dialog waited forever. Legacy files now go to disk until they are zipped,
+reads are capped (64 MiB in flight, big spans copied in 4 MiB pieces), and a
+progress line is printed every 2 s, the legacy step included.
+
+The app checks that the engine still runs: a status still 'running' with no
+:pack process is marked failed with Android's exit reason, and the log is
+copied to Download/PeanutsNova-modding. The 'Low disk space' line (meant for
+the Build, which Nova has not) is gone.
+---
+ .../dev/nxnative/android/MainActivity.java    | 12 +--
+ .../main/java/dev/peanuts/ui/GameSheet.java   |  3 +-
+ .../nxnative/android/ModAnalysisService.java  | 77 ++++++++++++++--
+ dm/tools/fc27probe.py                         | 87 ++++++++++++++-----
+ 4 files changed, 146 insertions(+), 33 deletions(-)
+
+diff --git a/android/app/src/main/java/dev/nxnative/android/MainActivity.java b/android/app/src/main/java/dev/nxnative/android/MainActivity.java
+index 79ea771b..ff1c9892 100644
+--- a/android/app/src/main/java/dev/nxnative/android/MainActivity.java
++++ b/android/app/src/main/java/dev/nxnative/android/MainActivity.java
+@@ -944,8 +944,8 @@ public final class MainActivity extends Activity {
+         // NOVA: no Prepare again / Build again (packs come from Peanuts Native: Import pack…); in their place the modding analysis of the game's .nup
+         if (g.gameDir.toLowerCase(java.util.Locale.ROOT).endsWith(".nup"))
+             pack.addView(new Ui.Setting(this, "🔬", "Analyser pour le modding", v -> {
+-                        String[] st = ModAnalysisService.readStatus(this);
+-                        if (st != null && (st[0].equals("running") || st[0].equals("starting")) && ModAnalysisService.statusFile(this).lastModified() > System.currentTimeMillis() - 30_000) novaProgress(this);
++                        String[] st = ModAnalysisService.checkedStatus(this);
++                        if (st != null && (st[0].equals("running") || st[0].equals("starting"))) novaProgress(this);
+                         else novaAnalyse(new File(g.gameDir), g.titleId, g.name);
+                     })
+                     .value("Lit les archives du jeu sur tous les cœurs · zip dans Download/PeanutsNova-modding").chevron(this).view);
+@@ -1569,8 +1569,8 @@ public final class MainActivity extends Activity {
+     void novaAnalyse(File nup, String titleId, String name) { novaAnalyse(this, nup, titleId, name); }
+ 
+     public static void novaAnalyse(android.app.Activity a, File nup, String titleId, String name) {
+-        String[] cur = ModAnalysisService.readStatus(a);
+-        if (cur != null && (cur[0].equals("running") || cur[0].equals("starting")) && ModAnalysisService.statusFile(a).lastModified() > System.currentTimeMillis() - 30_000) {
++        String[] cur = ModAnalysisService.checkedStatus(a);
++        if (cur != null && (cur[0].equals("running") || cur[0].equals("starting"))) {
+             novaProgress(a);   // one runs: its progress, not a second one
+             return;
+         }
+@@ -1663,7 +1663,7 @@ public final class MainActivity extends Activity {
+         long t0 = System.currentTimeMillis();
+         Runnable tick = new Runnable() { public void run() {
+             if (!dlg.isShowing()) return;
+-            String[] st = ModAnalysisService.readStatus(a);
++            String[] st = ModAnalysisService.checkedStatus(a);
+             if (st == null) { text.setText("En attente du moteur d'analyse…"); }
+             else {
+                 long d = 0, t = 0; try { d = Long.parseLong(st[1]); t = Long.parseLong(st[2]); } catch (NumberFormatException ignored) { }
+@@ -1673,7 +1673,7 @@ public final class MainActivity extends Activity {
+                 if (end) bar.setProgress(st[0].equals("done") ? 1000 : 0); else if (t > 0) bar.setProgress((int) (1000 * d / t));
+                 long age = (System.currentTimeMillis() - ModAnalysisService.statusFile(a).lastModified()) / 1000;
+                 sub.setText(end ? (st[0].equals("done") ? "Fini." : "Arrêté.")
+-                        : age > 60 ? "Aucune nouvelle depuis " + age + " s : le moteur s'est peut-être arrêté. Envoie une capture de cette fenêtre."
++                        : age > 60 ? "Aucune nouvelle depuis " + age + " s, mais le moteur tourne encore. Laisse-le faire ; s'il ne bouge plus après 10 min, envoie une capture."
+                         : "En cours depuis " + (System.currentTimeMillis() - t0) / 1000 + " s · dernière nouvelle il y a " + age + " s. Tu peux fermer cette fenêtre : l'analyse continue.");
+                 if (end) return;
+             }
+diff --git a/android/app/src/main/java/dev/peanuts/ui/GameSheet.java b/android/app/src/main/java/dev/peanuts/ui/GameSheet.java
+index ca0660f2..6fb28cff 100644
+--- a/android/app/src/main/java/dev/peanuts/ui/GameSheet.java
++++ b/android/app/src/main/java/dev/peanuts/ui/GameSheet.java
+@@ -228,8 +228,7 @@ public final class GameSheet {
+                         : defaultFolder != null ? PUi.joined("Default", defaultFolder) : "Default location. Tap to choose a folder.").chevron(a);
+         destination.view.setEnabled(!building);
+         PUi.add(box, destination.view, 12);
+-        // Space needed (P4/SpaceEstimate, warn-only — never disables Build, the multiplier is uncalibrated)
+-        renderSpaceLine();
++        // NOVA: no space line ("Low disk space" warned about a Build, and Nova has none)
+         boolean unsupported = chosenVersionState() == LibraryScanner.VersionState.UNSUPPORTED;
+         LinearLayout actions = PUi.row(a);
+         // while another game builds or waits, Build puts this one into the build queue (issue #348), and says so
+diff --git a/android/app/src/ondevice/java/dev/nxnative/android/ModAnalysisService.java b/android/app/src/ondevice/java/dev/nxnative/android/ModAnalysisService.java
+index 9b392e18..c6064bc0 100644
+--- a/android/app/src/ondevice/java/dev/nxnative/android/ModAnalysisService.java
++++ b/android/app/src/ondevice/java/dev/nxnative/android/ModAnalysisService.java
+@@ -39,8 +39,8 @@ public final class ModAnalysisService extends Service {
+      *  the last analysis's index when there is one */
+     public static boolean start(Context c, File nup, String titleId, String name, String rx) {
+         if (running) return false;
+-        String[] st = readStatus(c);
+-        if (st != null && (st[0].equals("running") || st[0].equals("starting")) && statusFile(c).lastModified() > System.currentTimeMillis() - 30_000) return false;
++        String[] st = checkedStatus(c);
++        if (st != null && (st[0].equals("running") || st[0].equals("starting"))) return false;
+         writeStatus(c, "starting", 0, 0, rx == null ? "Démarrage du moteur d'analyse…" : "Démarrage de l'extraction…");
+         Intent i = new Intent(c, ModAnalysisService.class).putExtra(EXTRA_NUP, nup.getPath()).putExtra(EXTRA_TITLE, titleId).putExtra(EXTRA_NAME, name);
+         if (rx != null) i.putExtra(EXTRA_RX, rx);
+@@ -52,8 +52,8 @@ public final class ModAnalysisService extends Service {
+      *  RomFS files) into one zip in Download/PeanutsNova-modding/, so later PC mods need no new extraction; false when a job already runs */
+     public static boolean startKit(Context c, File nup, String titleId, String name) {
+         if (running) return false;
+-        String[] st = readStatus(c);
+-        if (st != null && (st[0].equals("running") || st[0].equals("starting")) && statusFile(c).lastModified() > System.currentTimeMillis() - 30_000) return false;
++        String[] st = checkedStatus(c);
++        if (st != null && (st[0].equals("running") || st[0].equals("starting"))) return false;
+         writeStatus(c, "starting", 0, 0, "Démarrage du kit de modding…");
+         c.startForegroundService(new Intent(c, ModAnalysisService.class).putExtra(EXTRA_NUP, nup.getPath()).putExtra(EXTRA_TITLE, titleId)
+                 .putExtra(EXTRA_NAME, name).putExtra(EXTRA_KIT, true));
+@@ -77,6 +77,72 @@ public final class ModAnalysisService extends Service {
+         catch (IOException | RuntimeException e) { return null; }
+     }
+ 
++    /** True while the app's :pack process (where the tool's Python runs) is alive */
++    public static boolean packAlive(Context c) {
++        android.app.ActivityManager am = c.getSystemService(android.app.ActivityManager.class);
++        java.util.List<android.app.ActivityManager.RunningAppProcessInfo> ps = am == null ? null : am.getRunningAppProcesses();
++        if (ps == null) return true;   // unknown: say nothing
++        for (android.app.ActivityManager.RunningAppProcessInfo p : ps) if (p.processName.equals(c.getPackageName() + ":pack")) return true;
++        return false;
++    }
++
++    /**
++     * The status as readStatus gives it, but when it says running while the :pack process is gone (Android ended it: the job could not write "failed"), it is
++     * rewritten as failed with Android's reason (ApplicationExitInfo) and the job's log is copied to Download as …-arret.log. Called by the app's progress window
++     */
++    public static String[] checkedStatus(Context c) {
++        String[] st = readStatus(c);
++        if (st == null || !(st[0].equals("running") || st[0].equals("starting"))) return st;
++        long since = statusFile(c).lastModified();
++        if (since > System.currentTimeMillis() - 15_000 || packAlive(c)) return st;
++        String why = "";
++        if (android.os.Build.VERSION.SDK_INT >= 30) {
++            try {
++                android.app.ActivityManager am = c.getSystemService(android.app.ActivityManager.class);
++                for (android.app.ApplicationExitInfo e : am.getHistoricalProcessExitReasons(c.getPackageName(), 0, 10)) {
++                    if (!e.getProcessName().endsWith(":pack")) continue;
++                    why = " Raison donnée par Android : " + exitReason(e.getReason()) + (e.getDescription() != null ? " (" + e.getDescription() + ")" : "")
++                            + ", mémoire du moteur " + (e.getRss() >> 10) + " Mo, " + new SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(new Date(e.getTimestamp())) + ".";
++                    break;
++                }
++            } catch (RuntimeException e) { Log.w(TAG, "exit reasons: " + e); }
++        }
++        String logName = "";
++        try {
++            File work = new File(c.getCacheDir(), "mod-analysis"), last = null;
++            for (String n : new String[] {"kit.log", "extract.log", "analysis.log"}) {
++                File f = new File(work, n);
++                if (f.isFile() && (last == null || f.lastModified() > last.lastModified())) last = f;
++            }
++            if (last != null) {
++                File dir = outDir(); dir.mkdirs();
++                File to = new File(dir, last.getName().replace(".log", "") + "-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date()) + "-arret.log");
++                Files.copy(last.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING);
++                logName = " Le journal est dans Download/PeanutsNova-modding/" + to.getName() + " : envoie-le.";
++            }
++        } catch (IOException | RuntimeException e) { Log.w(TAG, "log copy: " + e); }
++        String msg = "Le moteur a été arrêté par Android en cours de route (à " + st[3] + ")." + why + logName + " Tu peux relancer.";
++        writeStatus(c, "failed", 0, 0, msg);
++        return readStatus(c);
++    }
++
++    private static String exitReason(int r) {
++        switch (r) {
++            case 1: return "le moteur s'est arrêté lui-même";
++            case 2: return "tué par un signal";
++            case 3: return "manque de mémoire (low memory killer)";
++            case 4: return "plantage Java";
++            case 5: return "plantage natif";
++            case 6: return "ne répondait plus (ANR)";
++            case 9: return "trop de ressources utilisées";
++            case 10: case 11: return "arrêté par l'utilisateur";
++            case 12: return "un processus dont il dépendait est mort";
++            case 14: return "gelé par le système";
++            case 15: case 16: return "application mise à jour ou modifiée";
++            default: return "code " + r;
++        }
++    }
++
+     public static File outDir() { return new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "PeanutsNova-modding"); }
+ 
+     private NotificationManager nm;
+@@ -248,7 +314,8 @@ public final class ModAnalysisService extends Service {
+                         long d = Long.parseLong(p[1]), t = Math.max(1, Long.parseLong(p[2]));
+                         String stage = p.length > 3 ? p[3] : "";
+                         String what = stage.equals("extract") ? "Extraction : " + d + " / " + t + " éléments"
+-                                : stage.equals("kit") ? "Kit : " + d + " / " + t + " éléments" : "Lecture des archives du jeu : " + d + " / " + t + " bundles";
++                                : stage.equals("kit") ? "Kit : " + d + " / " + t + " éléments"
++                                : stage.equals("legacy") ? "Kit : fichiers legacy " + d + " / " + t : "Lecture des archives du jeu : " + d + " / " + t + " bundles";
+                         nm.notify(NOTE, note(name, what, (int) (100 * d / t)));
+                         writeStatus(this, "running", d, t, what);
+                     }
+diff --git a/dm/tools/fc27probe.py b/dm/tools/fc27probe.py
+index 3f9c1ae6..b19e4f2a 100644
+--- a/dm/tools/fc27probe.py
++++ b/dm/tools/fc27probe.py
+@@ -307,9 +307,26 @@ def guids_in(d, known):
+         elif w[::-1] in known: out.setdefault(w[::-1], i)
+     return list(out)
+ 
++def rss():
++    """this process's resident memory in MiB (Linux), or -1"""
++    try:
++        with open("/proc/self/status") as f:
++            for l in f:
++                if l.startswith("VmRSS:"): return int(l.split()[1]) >> 10
++    except OSError: pass
++    return -1
++
+ def cmd_kit(src, out):
+-    import concurrent.futures, time, collections
++    """Memory stays low (a phone's low-memory killer ends the process without a word): the decoded legacy files go to a folder beside the kit, not to RAM,
++    the reads in flight are held under READ_CAP bytes, and a span above BIG is copied in pieces"""
++    import concurrent.futures, time, collections, shutil
+     t0 = time.time(); idx = os.path.join(out, "index.tsv.gz")
++    READ_CAP, BIG, PIECE = 64 << 20, 8 << 20, 4 << 20
++    legdir = os.path.join(out, "kit-legacy"); shutil.rmtree(legdir, ignore_errors=True); os.makedirs(legdir)
++    def keep(name, d):   # a decoded legacy file, on disk until it goes in the zip
++        fn = os.path.join(legdir, f"{len(leg_files)}.bin")
++        with open(fn, "wb") as f: f.write(d)
++        leg_files[name] = fn
+     if not os.path.isfile(idx) or not os.path.isfile(os.path.join(out, "tables.zip")):
+         print("no index.tsv.gz yet: reading the game's archives first", flush=True); cmd_all(src, out)
+     chunks = install_chunks(src); cas_names, cas_ix = [], {}
+@@ -352,15 +369,19 @@ def cmd_kit(src, out):
+             try: blocks(fetch(cas, off, size)); ok += 1
+             except Exception: pass
+         print(f"ooz: {ok} / {min(50, len(collectors))} collectors decode", flush=True)
+-        level, seen, tot = [], set(), 0
+-        for name, cas, off, size in collectors:
++        level, seen, tot = collections.deque(), set(), 0; tick = [0.0]
++        def lnote(i, n):   # the legacy step's progress (its total grows as manifests name more chunks)
++            if time.time() - tick[0] > 2: tick[0] = time.time(); print(f"progress {i} {max(n, 1)} legacy", flush=True)
++        for ci_, (name, cas, off, size) in enumerate(collectors):
++            lnote(ci_, len(collectors))
+             try: d = blocks(fetch(cas, off, size))
+             except Exception as e: print(f"{name} ({cas} @{off}): {e}", flush=True); continue
+-            if d: leg_files[f"legacy/ebx/{name.replace('/', '~')}~{off}.ebx"] = d
++            if d: keep(f"legacy/ebx/{name.replace('/', '~')}~{off}.ebx", d)
+             for g in guids_in(d, G):
+                 if g not in seen: seen.add(g); level.append((g, 1, name))
++        n_done = 0
+         while level:
+-            g, lv, parent = level.pop(0)
++            g, lv, parent = level.popleft(); n_done += 1; lnote(n_done, n_done + len(level))
+             cas, off, size = G[g]
+             if size > 256 << 20 or tot + size > cap: leg_rows.append((g.hex(), lv, parent, cas, off, size, "skipped (size)")); continue
+             tot += size; key = ci(cas) << 74 | off << 34 | size << 2 | 3; spans.append(key); ref[key] = g.hex()
+@@ -370,12 +391,15 @@ def cmd_kit(src, out):
+                     d = blocks(fetch(cas, off, size), want=32 << 20)
+                     note = f"decoded {len(d)}"
+                     if len(d) <= 16 << 20:
+-                        leg_files[f"legacy/chunk/{g.hex()}.bin"] = d
++                        keep(f"legacy/chunk/{g.hex()}.bin", d)
+                         for g2 in guids_in(d, G):
+                             if g2 not in seen: seen.add(g2); level.append((g2, 2, g.hex()))
+                 except Exception as e: note = f"not decoded: {e}"
+             leg_rows.append((g.hex(), lv, parent, cas, off, size, note))
++            d = None
+         print(f"legacy: {len(collectors)} collectors, {sum(1 for r in leg_rows if r[1] == 1)} manifests, {sum(1 for r in leg_rows if r[1] == 2)} file chunks, {tot >> 20} MiB", flush=True)
++    G = collectors = seen_col = None; d = None
++    print(f"memory: {rss()} MiB", flush=True)
+     spans.sort()
+     uniq, last = [], None
+     for s in spans:
+@@ -384,12 +408,15 @@ def cmd_kit(src, out):
+     for s in spans: stat[KIND[s & 3]] += (s >> 2) & 0xFFFFFFFF
+     print("kit: " + ", ".join(f"{k} {v >> 20} MiB" for k, v in stat.items()), flush=True)
+     print(f"progress 0 {total} kit", flush=True)
+-    batches, cur, cur_n = [], [], 0   # reading jobs: runs of one cas file, about 16 MiB each
++    batches, cur, cur_n = [], [], 0   # reading jobs: runs of one cas file, about 8 MiB each; a span above BIG is a job of its own
+     for s in spans:
+-        if cur and (cur[0] >> 74 != s >> 74 or cur_n > 16 << 20): batches.append(cur); cur, cur_n = [], 0
+-        cur.append(s); cur_n += (s >> 2) & 0xFFFFFFFF
++        n = (s >> 2) & 0xFFFFFFFF
++        if cur and (cur[0] >> 74 != s >> 74 or cur_n + n > BIG or n > BIG): batches.append(cur); cur, cur_n = [], 0
++        cur.append(s); cur_n += n
+     if cur: batches.append(cur)
++    def size_of(batch): return sum((s >> 2) & 0xFFFFFFFF for s in batch)
+     def read(batch):
++        if len(batch) == 1 and (batch[0] >> 2) & 0xFFFFFFFF > BIG: return batch, None   # copied in pieces by the writer
+         out = []
+         with src.open(cas_names[batch[0] >> 74]) as f:
+             for s in batch:
+@@ -400,28 +427,48 @@ def cmd_kit(src, out):
+     with zipfile.ZipFile(zp, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
+         with z.open("spans.bin", "w", force_zip64=True) as w, gzip.open(tsv, "wt") as t, concurrent.futures.ThreadPoolExecutor(workers) as ex:
+             t.write("kind\tcas\toffset\tstored\tpos\tref\n")
+-            pend = collections.deque(); it = iter(batches)
++            pend = collections.deque(); it = iter(batches); held = [0]; last_note = [0.0, time.time()]
+             def fill():
+-                while len(pend) < 2 * workers:
++                while len(pend) < 2 * workers and (not pend or held[0] < READ_CAP):
+                     b = next(it, None)
+                     if b is None: return
+-                    pend.append(ex.submit(read, b))
++                    n = size_of(b) if not (len(b) == 1 and size_of(b) > BIG) else 0
++                    held[0] += n; pend.append((n, ex.submit(read, b)))
++            def note(force=False):
++                if force or time.time() - last_note[0] > 2:
++                    last_note[0] = time.time(); print(f"progress {done} {total} kit", flush=True)
++                    if last_note[0] - last_note[1] > 60: last_note[1] = last_note[0]; print(f"memory: {rss()} MiB, {pos >> 20} MiB written", flush=True)
+             fill()
+             while pend:
+-                batch, datas = pend.popleft().result(); fill()
+-                for s, b in zip(batch, datas):
+-                    w.write(b)
+-                    t.write(f"{KIND[s & 3]}\t{cas_names[s >> 74]}\t{(s >> 34) & 0xFFFFFFFFFF}\t{len(b)}\t{pos}\t{ref.get(s, '')}\n"); pos += len(b)
+-                done += len(batch)
+-                print(f"progress {done} {total} kit", flush=True)
++                n, fut = pend.popleft(); batch, datas = fut.result(); held[0] -= n; fill()
++                if datas is None:   # one big span, in pieces
++                    s = batch[0]; size = (s >> 2) & 0xFFFFFFFF; got = 0
++                    with src.open(cas_names[s >> 74]) as f:
++                        f.seek((s >> 34) & 0xFFFFFFFFFF)
++                        while got < size:
++                            b = f.read(min(PIECE, size - got))
++                            if not b: break
++                            w.write(b); got += len(b); note()
++                    t.write(f"{KIND[s & 3]}\t{cas_names[s >> 74]}\t{(s >> 34) & 0xFFFFFFFFFF}\t{got}\t{pos}\t{ref.get(s, '')}\n"); pos += got
++                else:
++                    for s, b in zip(batch, datas):
++                        w.write(b)
++                        t.write(f"{KIND[s & 3]}\t{cas_names[s >> 74]}\t{(s >> 34) & 0xFFFFFFFFFF}\t{len(b)}\t{pos}\t{ref.get(s, '')}\n"); pos += len(b)
++                datas = None
++                done += len(batch); note()
++            note(True)
+         z.write(tsv, "spans.tsv.gz"); os.remove(tsv)
+         z.write(os.path.join(out, "tables.zip"), "tables.zip"); z.write(idx, "index.tsv.gz")
+         z.writestr("legacy.tsv", "guid\tlevel\tparent\tcas\toffset\tstored\tnote\n" + "".join("\t".join(map(str, r)) + "\n" for r in leg_rows))
+-        for n, d in leg_files.items(): z.writestr(n, d, zipfile.ZIP_DEFLATED)
++        for n, fn in leg_files.items(): z.write(fn, n, zipfile.ZIP_DEFLATED)
++        shutil.rmtree(legdir, ignore_errors=True)
++        print(f"{len(leg_files)} legacy files", flush=True)
+         nf = 0
+         for rel, size, _ in src.files():
+             if (rel.startswith("Data/") or rel.startswith("Patch/")) and not rel.endswith((".cas", ".toc")) and size <= 64 << 20:
+-                z.writestr(f"files/{rel}", src.read(rel), zipfile.ZIP_DEFLATED); nf += 1
++                zi = zipfile.ZipInfo(f"files/{rel}", time.localtime()[:6]); zi.compress_type = zipfile.ZIP_DEFLATED
++                with src.open(rel) as f, z.open(zi, "w") as o: shutil.copyfileobj(f, o, PIECE)
++                nf += 1
+         z.writestr("README.txt", f"""Kit de modding Peanuts Nova ({src.desc})
+ fc27probe kit, {time.strftime('%Y-%m-%d %H:%M')}
+ 
+-- 
+2.43.0
+
