@@ -11,6 +11,10 @@ downloader does for PC (FBCHUNKS prefix of 1126 bytes, SaveType_Squads header, t
   fetch [--platform nx] [--out DIR]          download the newest roster of that platform: DIR/Squads<date>000000, DIR/switch/INDEX and DATA
   build <roster .bin> <name> [--out DIR]     the same from a roster file already downloaded (name: Squads<YYYYMMDD>000000)
   inspect <file or Eden save zip>            what a squad file or a save export holds (layout, database, tables)
+  faces <squad file> <pairs file> [--out DIR]
+                                             give players a real-face head: each line PLAYER=HEAD (head asset ids, as the
+                                             content/character/player/<name>_<id> bundles are named) sets that player's headassetid to HEAD,
+                                             headclasscode 0 and hashighqualityhead 1; the table and database checksums are recomputed
   patch-save <Eden save zip> <squad file> <out zip>
                                              replace the squad slot of a save exported by Eden (Properties > Save data > Export) with the
                                              squad file, keeping everything else; the result imports with Save data > Import
@@ -85,6 +89,76 @@ def db_info(db: bytes) -> dict:
 
 def schema_of(info: dict) -> str:
     return "PC / PS5 / Xbox Series / Switch 2 (82 tables)" if info["xscJ"] else "Switch / PS4 / Xbox One (81 tables)"
+
+
+# ---- tables: {u32 ?, u32 record size, ..., u16 records, u16 valid at +16, u8 fields at +24, header CRC at +32 over the 32 bytes before it,
+# 16-byte field descriptors {u32 type, u32 bit offset, char short name[4], u32 bits} from +36, the records, and the body CRC in the table's
+# last 4 bytes over everything from +36 (both CRC-32/MPEG-2; checked on all 81 tables of the Switch database)
+def table_offsets(db: bytes) -> dict:
+    n = struct.unpack_from("<I", db, 16)[0]; base = 24 + 8 * n + 4
+    return {db[24 + 8 * i:28 + 8 * i].decode("latin1"): base + struct.unpack_from("<I", db, 28 + 8 * i)[0] for i in range(n)}
+
+def table_end(db: bytes, off: int) -> int:
+    later = [o for o in table_offsets(db).values() if o > off]
+    return min(later) if later else len(db)
+
+def table_crc_ok(db: bytes, off: int) -> bool:
+    end = table_end(db, off)
+    return (crc_mpeg2(db[off:off + 32]) == struct.unpack_from("<I", db, off + 32)[0]
+            and crc_mpeg2(db[off + 36:end - 4]) == struct.unpack_from("<I", db, end - 4)[0])
+
+class Table:
+    """bit-packed records of one table, edited in place in a bytearray database"""
+    def __init__(self, db: bytearray, short: str):
+        self.db = db; self.off = table_offsets(db)[short]
+        self.rec_size = struct.unpack_from("<I", db, self.off + 4)[0]
+        self.n_valid = struct.unpack_from("<HH", db, self.off + 16)[1]
+        nf = struct.unpack_from("<I", db, self.off + 24)[0] & 0xFF
+        self.fields = {}
+        for i in range(nf):
+            ty, bo, sn, depth = struct.unpack_from("<II4sI", db, self.off + 36 + 16 * i)
+            self.fields[sn.rstrip(b"\0").decode("latin1")] = (ty, bo, depth)
+        self.start = self.off + 36 + 16 * nf
+
+    def _pos(self, r, f):
+        ty, bo, depth = self.fields[f]
+        if ty != 3: raise ValueError(f"{f}: not an integer field")
+        return (self.start + r * self.rec_size) * 8 + bo, depth
+
+    def get(self, r, f):
+        pos, n = self._pos(r, f); v = 0
+        for k in range(n): v |= ((self.db[(pos + k) >> 3] >> ((pos + k) & 7)) & 1) << k
+        return v
+
+    def set(self, r, f, v):
+        pos, n = self._pos(r, f)
+        if not 0 <= v < 1 << n: raise ValueError(f"{f}: {v} does not fit in {n} bits")
+        for k in range(n):
+            i, b = (pos + k) >> 3, (pos + k) & 7
+            self.db[i] = (self.db[i] & ~(1 << b)) | (((v >> k) & 1) << b)
+
+    def fix_crc(self):
+        end = table_end(self.db, self.off)
+        struct.pack_into("<I", self.db, end - 4, crc_mpeg2(self.db[self.off + 36:end - 4]))
+
+
+# players (CZUM): headassetid GEba, headclasscode HvCm (0 real face, 1 generic), hashighqualityhead ykrW
+PLAYERS, HEADASSETID, HEADCLASS, HQHEAD = "CZUM", "GEba", "HvCm", "ykrW"
+
+def set_faces(db: bytes, pairs) -> bytes:
+    """[(player head id, head)] -> the database with those players on those heads"""
+    out = bytearray(db); t = Table(out, PLAYERS)
+    rows = {}
+    for r in range(t.n_valid): rows.setdefault(t.get(r, HEADASSETID), []).append(r)
+    for player, head in pairs:
+        rs = rows.get(player, [])
+        if len(rs) != 1: raise SystemExit(f"player {player}: {len(rs)} rows with that headassetid")
+        r = rs[0]
+        print(f"  {player}: head {t.get(r, HEADASSETID)} class {t.get(r, HEADCLASS)} -> head {head} class 0")
+        t.set(r, HEADASSETID, head); t.set(r, HEADCLASS, 0); t.set(r, HQHEAD, 1)
+    t.fix_crc()
+    if not table_crc_ok(bytes(out), t.off): raise SystemExit("players table checksum still wrong")
+    return bytes(out)
 
 
 # ---- the squad file container (xAranaktu/FIFASquadFileDownloader save_squads, byte for byte)
@@ -241,6 +315,7 @@ def main() -> None:
     a = sp.add_parser("fetch"); a.add_argument("--platform", default="nx"); a.add_argument("--out", default="out")
     a = sp.add_parser("build"); a.add_argument("bin"); a.add_argument("name"); a.add_argument("--out", default="out")
     a = sp.add_parser("inspect"); a.add_argument("path")
+    a = sp.add_parser("faces"); a.add_argument("squad_file"); a.add_argument("pairs"); a.add_argument("--out", default="out")
     a = sp.add_parser("patch-save"); a.add_argument("save_zip"); a.add_argument("squad_file"); a.add_argument("out_zip")
     args = ap.parse_args()
     if args.cmd == "fetch":
@@ -252,6 +327,14 @@ def main() -> None:
         write_outputs(refpack_unpack(open(args.bin, "rb").read()), args.name, args.out)
     elif args.cmd == "inspect":
         cmd_inspect(args.path)
+    elif args.cmd == "faces":
+        f = open(args.squad_file, "rb").read(); _, _, db = parse_squad_file(f)
+        pairs = []
+        for line in open(args.pairs):
+            line = line.split("#")[0].split("\t")[0].strip()
+            if line: a_, b_ = line.split("="); pairs.append((int(a_), int(b_)))
+        name = f[18:58].split(b"\0")[0].decode().removeprefix("EA_")
+        write_outputs(set_faces(db, pairs), name, args.out)
     else:
         cmd_patch(args.save_zip, args.squad_file, args.out_zip)
 
