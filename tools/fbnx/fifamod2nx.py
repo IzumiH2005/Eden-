@@ -62,15 +62,18 @@ def main():
     ap.add_argument("--base"); ap.add_argument("--name", default="FC27 Mod PC")
     ap.add_argument("--no-ebx", action="store_true", help="textures only")
     ap.add_argument("--skip", default="", help="regex: assets of the mods to leave out")
+    ap.add_argument("--pick", default="", help="regex: only the mods' assets whose own name (before --rename) matches")
     ap.add_argument("--rename", action="append", default=[], help="PATTERN=>REPLACEMENT (re.sub) from a mod's names to the game's")
     ap.add_argument("--tocs", default="Patch,Data")
     a = ap.parse_args()
-    tocsel = a.tocs.split(","); skip = re.compile(a.skip) if a.skip else None
+    tocsel = a.tocs.split(","); skip = re.compile(a.skip) if a.skip else None; pick = re.compile(a.pick) if a.pick else None
     renames = [(re.compile(x.split("=>")[0]), x.split("=>")[1]) for x in a.rename]
     def game_name(n):
         for rx, to in renames: n = rx.sub(to, n)
         return n.lower()
     mods = [fetm.Mod(p) for p in a.mods]
+    if pick:   # several of a mod's assets can map to one game asset (variations): keep the chosen ones before renaming
+        for m in mods: m.ebx = [e for e in m.ebx if pick.search(e["name"])]; m.res = [e for e in m.res if pick.search(e["name"])]
     wanted = {("ebx", game_name(e["name"])) for m in mods for e in m.ebx} | {("res", game_name(e["name"])) for m in mods for e in m.res}
     in_game = set()   # which of them the Switch game has (the analysis' index)
     import gzip
