@@ -33,6 +33,7 @@ class Mod:
     def __init__(self, path):
         self.d = d = open(path, "rb").read()
         if d[:4] != b"FETM": raise ValueError(f"{path}: not a FETM .fifamod")
+        self.version = d[4]   # 3: FC 27; 2: FC 26 (5 zero bytes instead of 6 around the data base, no "extra" bundle list after the ebx)
         r = R(d, 5)
         self.game = r.s7(); r.p += 7   # then 7 bytes (the game's version...)
         self.title = r.s7(); self.author = r.s7(); r.p += 2; self.category = r.s7()
@@ -46,14 +47,15 @@ class Mod:
             break
         else: raise ValueError(f"{path}: no thumbnail length")
         end = jpg + n   # then u64, 6 zero bytes, u32 data base, u32 file size, 6 zero bytes
-        self.base, self.size = struct.unpack_from("<II", d, end + 14)
+        z = 6 if self.version >= 3 else 5
+        self.base, self.size = struct.unpack_from("<II", d, end + 8 + z)
         if self.size != len(d): raise ValueError(f"{path}: size field {self.size} for {len(d)} bytes")
-        r.p = end + 28
+        r.p = end + 16 + 2 * z
         self.bundles = []
         for _ in range(r.count()):
             self.bundles.append({"name": r.raw(r.u8()).decode(), "hash": r.raw(8).hex(), "handler": r.raw(4).hex()})
         self.ebx = [self._ebx(r) for _ in range(r.count())]
-        self.extra = [r.raw(8).hex() for _ in range(r.vi())]
+        self.extra = [r.raw(8).hex() for _ in range(r.vi())] if self.version >= 3 else []
         self.res = [self._res(r) for _ in range(r.count())]
         self.chunks = [self._chunk(r) for _ in range(r.count())]
         self.tail = r.p
