@@ -1,0 +1,131 @@
+From e730135c394877ee79cf2a0893a784cd83e1b5f3 Mon Sep 17 00:00:00 2001
+From: nova <nova@localhost>
+Date: Sat, 28 Nov 2026 23:36:37 +0000
+Subject: [PATCH 8/8] Peanuts Nova: the kit past a missing cas file, a failure
+ that stays failed
+
+The index names cas files of every install chunk, but a game may lack some
+(a commentary language: commentaryfull_dut_nl); the kit read one and stopped.
+It now leaves those spans out and lists the files in missing.txt.
+
+The progress watcher could write 'running' over the job's 'failed' when the
+last progress line and the error came in the same second, and the dialog then
+waited forever. It is stopped and joined before the final status. The engine
+check also counts a cached :pack process (job over) as not running, and when
+the log ends with a [RED] line it says that error rather than blaming Android.
+---
+ .../nxnative/android/ModAnalysisService.java  | 22 ++++++++++++++-----
+ dm/tools/fc27probe.py                         |  9 ++++++++
+ 2 files changed, 25 insertions(+), 6 deletions(-)
+
+diff --git a/android/app/src/ondevice/java/dev/nxnative/android/ModAnalysisService.java b/android/app/src/ondevice/java/dev/nxnative/android/ModAnalysisService.java
+index c6064bc0..ad332139 100644
+--- a/android/app/src/ondevice/java/dev/nxnative/android/ModAnalysisService.java
++++ b/android/app/src/ondevice/java/dev/nxnative/android/ModAnalysisService.java
+@@ -82,7 +82,9 @@ public final class ModAnalysisService extends Service {
+         android.app.ActivityManager am = c.getSystemService(android.app.ActivityManager.class);
+         java.util.List<android.app.ActivityManager.RunningAppProcessInfo> ps = am == null ? null : am.getRunningAppProcesses();
+         if (ps == null) return true;   // unknown: say nothing
+-        for (android.app.ActivityManager.RunningAppProcessInfo p : ps) if (p.processName.equals(c.getPackageName() + ":pack")) return true;
++        // a :pack process kept cached after its job (no foreground service any more) is not a job running
++        for (android.app.ActivityManager.RunningAppProcessInfo p : ps)
++            if (p.processName.equals(c.getPackageName() + ":pack") && p.importance < android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_CACHED) return true;
+         return false;
+     }
+ 
+@@ -107,7 +109,7 @@ public final class ModAnalysisService extends Service {
+                 }
+             } catch (RuntimeException e) { Log.w(TAG, "exit reasons: " + e); }
+         }
+-        String logName = "";
++        String logName = "", red = null;
+         try {
+             File work = new File(c.getCacheDir(), "mod-analysis"), last = null;
+             for (String n : new String[] {"kit.log", "extract.log", "analysis.log"}) {
+@@ -115,13 +117,17 @@ public final class ModAnalysisService extends Service {
+                 if (f.isFile() && (last == null || f.lastModified() > last.lastModified())) last = f;
+             }
+             if (last != null) {
++                try (BufferedReader r = new BufferedReader(new FileReader(last))) {   // the job's own error, when it wrote one before it stopped
++                    for (String l; (l = r.readLine()) != null; ) if (l.startsWith("[RED] ")) red = l.substring(6);
++                }
+                 File dir = outDir(); dir.mkdirs();
+                 File to = new File(dir, last.getName().replace(".log", "") + "-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date()) + "-arret.log");
+                 Files.copy(last.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                 logName = " Le journal est dans Download/PeanutsNova-modding/" + to.getName() + " : envoie-le.";
+             }
+         } catch (IOException | RuntimeException e) { Log.w(TAG, "log copy: " + e); }
+-        String msg = "Le moteur a été arrêté par Android en cours de route (à " + st[3] + ")." + why + logName + " Tu peux relancer.";
++        String msg = red != null ? "Le moteur s'est arrêté sur une erreur (à " + st[3] + ") : " + red + "." + logName
++                : "Le moteur a été arrêté par Android en cours de route (à " + st[3] + ")." + why + logName + " Tu peux relancer.";
+         writeStatus(c, "failed", 0, 0, msg);
+         return readStatus(c);
+     }
+@@ -181,7 +187,8 @@ public final class ModAnalysisService extends Service {
+             Thread watch = new Thread(() -> watch(log, name, done), "nova-mod-analysis-progress");
+             watch.start();
+             int code = PackNative.packRun("dm/tools/fc27probe.py", new String[] {"all", nup.getPath(), work.getPath()}, log.getPath());
+-            done[0] = true;
++            done[0] = true; watch.interrupt();   // NOVA: the watcher stops before the last status: a late "running" over "failed" froze the dialog
++            try { watch.join(5000); } catch (InterruptedException ignored) { /* the status below is written all the same */ }
+             File zip = new File(work, "modding.zip");
+             if (code != 0 || !zip.isFile()) throw new IOException("the analysis stopped (code " + code + "): " + tail(log));
+             File dir = outDir();
+@@ -225,7 +232,8 @@ public final class ModAnalysisService extends Service {
+             Thread watch = new Thread(() -> watch(log, name, done), "nova-mod-analysis-progress");
+             watch.start();
+             int code = PackNative.packRun("dm/tools/fc27probe.py", new String[] {"extract", nup.getPath(), work.getPath(), rx}, log.getPath());
+-            done[0] = true;
++            done[0] = true; watch.interrupt();   // NOVA: the watcher stops before the last status: a late "running" over "failed" froze the dialog
++            try { watch.join(5000); } catch (InterruptedException ignored) { /* the status below is written all the same */ }
+             File zip = new File(work, "items.zip");
+             if (code != 0 || !zip.isFile()) throw new IOException("the extraction stopped (code " + code + "): " + tail(log));
+             File dir = outDir();
+@@ -269,7 +277,8 @@ public final class ModAnalysisService extends Service {
+             Thread watch = new Thread(() -> watch(log, name, done), "nova-mod-analysis-progress");
+             watch.start();
+             int code = PackNative.packRun("dm/tools/fc27probe.py", new String[] {"kit", nup.getPath(), work.getPath()}, log.getPath());
+-            done[0] = true;
++            done[0] = true; watch.interrupt();   // NOVA: the watcher stops before the last status: a late "running" over "failed" froze the dialog
++            try { watch.join(5000); } catch (InterruptedException ignored) { /* the status below is written all the same */ }
+             if (code != 0 || !zip.isFile()) throw new IOException("the kit stopped (code " + code + "): " + tail(log));
+             File dir = outDir();
+             if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot make " + dir);
+@@ -316,6 +325,7 @@ public final class ModAnalysisService extends Service {
+                         String what = stage.equals("extract") ? "Extraction : " + d + " / " + t + " éléments"
+                                 : stage.equals("kit") ? "Kit : " + d + " / " + t + " éléments"
+                                 : stage.equals("legacy") ? "Kit : fichiers legacy " + d + " / " + t : "Lecture des archives du jeu : " + d + " / " + t + " bundles";
++                        if (done[0] || Thread.currentThread().isInterrupted()) return;
+                         nm.notify(NOTE, note(name, what, (int) (100 * d / t)));
+                         writeStatus(this, "running", d, t, what);
+                     }
+diff --git a/dm/tools/fc27probe.py b/dm/tools/fc27probe.py
+index b19e4f2a..6191f29c 100644
+--- a/dm/tools/fc27probe.py
++++ b/dm/tools/fc27probe.py
+@@ -400,6 +400,14 @@ def cmd_kit(src, out):
+         print(f"legacy: {len(collectors)} collectors, {sum(1 for r in leg_rows if r[1] == 1)} manifests, {sum(1 for r in leg_rows if r[1] == 2)} file chunks, {tot >> 20} MiB", flush=True)
+     G = collectors = seen_col = None; d = None
+     print(f"memory: {rss()} MiB", flush=True)
++    # cas files the index names but this game does not have (an install chunk left out, like a commentary language: commentaryfull_dut_nl)
++    missing = set()
++    for i, c in enumerate(cas_names):
++        try: src.open(c).close()
++        except FileNotFoundError: missing.add(i)
++    if missing:
++        n0 = len(spans); spans = [s for s in spans if s >> 74 not in missing]
++        print(f"missing: {len(missing)} cas files not in the game, {n0 - len(spans)} spans left out ({', '.join(sorted({cas_names[i].rsplit('/', 1)[0] for i in missing})[:8])})", flush=True)
+     spans.sort()
+     uniq, last = [], None
+     for s in spans:
+@@ -459,6 +467,7 @@ def cmd_kit(src, out):
+             note(True)
+         z.write(tsv, "spans.tsv.gz"); os.remove(tsv)
+         z.write(os.path.join(out, "tables.zip"), "tables.zip"); z.write(idx, "index.tsv.gz")
++        if missing: z.writestr("missing.txt", "".join(cas_names[i] + "\n" for i in sorted(missing, key=lambda i: cas_names[i])))
+         z.writestr("legacy.tsv", "guid\tlevel\tparent\tcas\toffset\tstored\tnote\n" + "".join("\t".join(map(str, r)) + "\n" for r in leg_rows))
+         for n, fn in leg_files.items(): z.write(fn, n, zipfile.ZIP_DEFLATED)
+         shutil.rmtree(legdir, ignore_errors=True)
+-- 
+2.43.0
+

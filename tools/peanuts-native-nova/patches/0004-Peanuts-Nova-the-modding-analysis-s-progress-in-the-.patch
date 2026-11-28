@@ -1,7 +1,7 @@
 From 74a444054e5e3f6af5e26e81e7a83532486c35b9 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 28 Nov 2026 10:32:32 +0000
-Subject: [PATCH 4/7] Peanuts Nova: the modding analysis's progress in the app
+Subject: [PATCH 4/8] Peanuts Nova: the modding analysis's progress in the app
 
 ModAnalysisService writes its state to files/mod-analysis-status.txt (the
 app's processes share it): starting, running with bundles read / total,

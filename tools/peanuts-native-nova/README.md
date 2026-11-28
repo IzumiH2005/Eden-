@@ -78,6 +78,9 @@ plafonnées, et une ligne de progression sort toutes les 2 s. Si Android arrête
 voit (plus de processus `:pack`), donne la raison qu'Android a enregistrée et copie le journal dans
 `Download/PeanutsNova-modding/<journal>-<date>-arret.log` (patch 0007). La ligne « Low disk space » de la fiche du jeu,
 héritée du Build de Peanuts Native, a été retirée.
+Les fichiers cas que l'index nomme mais que le jeu n'a pas (une langue de commentaires absente, comme
+`commentaryfull_dut_nl`) sont laissés de côté et listés dans `missing.txt` du kit ; une erreur du moteur reste affichée
+comme échec, avec sa ligne `[RED]` (patch 0008).
 
 ## Installer et récupérer ses jeux
 

@@ -1,7 +1,7 @@
 From c836194eaf98d477dcf979d8915a3b903f768b15 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 28 Nov 2026 21:55:10 +0000
-Subject: [PATCH 6/7] Peanuts Nova: Complete modding kit (fc27probe kit) beside
+Subject: [PATCH 6/8] Peanuts Nova: Complete modding kit (fc27probe kit) beside
  the analysis
 
 One extraction for every later PC mod: every ebx, the light res, every

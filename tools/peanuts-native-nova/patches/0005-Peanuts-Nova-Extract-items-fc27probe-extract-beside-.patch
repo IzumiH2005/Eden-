@@ -1,7 +1,7 @@
 From 90be5c84b088bf80e86670c50abe07624d94141e Mon Sep 17 00:00:00 2001
 From: nova <nova@localhost>
 Date: Sat, 28 Nov 2026 11:07:02 +0000
-Subject: [PATCH 5/7] Peanuts Nova: Extract items (fc27probe extract) beside
+Subject: [PATCH 5/8] Peanuts Nova: Extract items (fc27probe extract) beside
  the modding analysis
 
 ---

@@ -1,7 +1,7 @@
 From b1485fed3dddd596f91ddec49856b631ab0a1663 Mon Sep 17 00:00:00 2001
 From: nova <nova@localhost>
 Date: Sat, 28 Nov 2026 23:20:01 +0000
-Subject: [PATCH 7/7] Peanuts Nova: the modding kit in low memory, a stopped
+Subject: [PATCH 7/8] Peanuts Nova: the modding kit in low memory, a stopped
  engine told
 
 The kit kept every decoded legacy file in memory (up to 2 GB) and read large

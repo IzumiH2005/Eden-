@@ -400,6 +400,14 @@ def cmd_kit(src, out):
         print(f"legacy: {len(collectors)} collectors, {sum(1 for r in leg_rows if r[1] == 1)} manifests, {sum(1 for r in leg_rows if r[1] == 2)} file chunks, {tot >> 20} MiB", flush=True)
     G = collectors = seen_col = None; d = None
     print(f"memory: {rss()} MiB", flush=True)
+    # cas files the index names but this game does not have (an install chunk left out, like a commentary language: commentaryfull_dut_nl)
+    missing = set()
+    for i, c in enumerate(cas_names):
+        try: src.open(c).close()
+        except FileNotFoundError: missing.add(i)
+    if missing:
+        n0 = len(spans); spans = [s for s in spans if s >> 74 not in missing]
+        print(f"missing: {len(missing)} cas files not in the game, {n0 - len(spans)} spans left out ({', '.join(sorted({cas_names[i].rsplit('/', 1)[0] for i in missing})[:8])})", flush=True)
     spans.sort()
     uniq, last = [], None
     for s in spans:
@@ -459,6 +467,7 @@ def cmd_kit(src, out):
             note(True)
         z.write(tsv, "spans.tsv.gz"); os.remove(tsv)
         z.write(os.path.join(out, "tables.zip"), "tables.zip"); z.write(idx, "index.tsv.gz")
+        if missing: z.writestr("missing.txt", "".join(cas_names[i] + "\n" for i in sorted(missing, key=lambda i: cas_names[i])))
         z.writestr("legacy.tsv", "guid\tlevel\tparent\tcas\toffset\tstored\tnote\n" + "".join("\t".join(map(str, r)) + "\n" for r in leg_rows))
         for n, fn in leg_files.items(): z.write(fn, n, zipfile.ZIP_DEFLATED)
         shutil.rmtree(legdir, ignore_errors=True)
