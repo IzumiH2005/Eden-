@@ -81,10 +81,31 @@ Comparé sur Bukayo Saka (sa tête du jeu Switch, `var_0`, et celle du pack PC, 
 | Textures | BC 1024² | BC 512² block-linear | fait (`facepack2nx.py`) |
 
 Les métadonnées de res du manifeste (16 octets) : `{u32 offset de la table de relocation, u32 sa taille, 8 octets}` ;
-les 8 derniers octets sont la taille des données après l'en-tête pour un `MeshSet`, un hash (pas FNV/SHA-1/MD5 du
-contenu) pour les morphs et les maillages de base. Manifeste d'un bundle : `{u32 BE taille}` puis
-`{magic 9D798ED6, total, nb ebx, nb res, nb chunks, offset des chaînes}`, SHA-1 × total, (nom, taille) des ebx puis
-des res, types des res, métadonnées 16 octets × res, RID 8 octets × res, chunks (GUID, offset logique, taille), chaînes.
+les 8 derniers octets sont la taille des données après l'en-tête pour un `MeshSet`, et pour les morphs et maillages de base
+le **MurmurHash3 x64-128 (graine 0) des données de la res, moitié h1 en u64 little-endian** (vérifié sur toutes les res du
+jeu extraites).
+
+Manifeste d'un bundle (`fbmanifest.py`, réécriture identique vérifiée sur 84 manifestes) : `{u32 BE taille}` puis l'en-tête
+`{magic 9D798ED6, total, nb ebx, nb res, nb chunks, offset des chaînes, offset et taille du bloc de métadonnées des chunks}`,
+SHA-1 × total, (nom, taille) des ebx puis des res, types des res, métadonnées 16 octets × res, RID 8 octets × res, chunks (GUID,
+offset logique, taille), chaînes (une par ebx/res, **sans partage**), puis le bloc de métadonnées des chunks (DbObject).
+
+EBX (`fbebx.py`) : RIFF `EBX`/`EBXD` puis `EFIX` (partition, types, instances triées par GUID, pointeurs, références de res,
+imports). Le `headmorphpreset` n'est que du câblage : il importe les ebx `headmorphblend` et `headmorphblenduv0` du joueur.
+
+Morph (res `675fa1b1`) : en-tête 0x70 `{u32 2, u32 niveaux (PC 4, Switch 3), u32 1 = forme / 0x21 = UV, u32 1, 12 × u64
+offsets}`, puis 8 tableaux de 4 u32 par niveau à 0x70…0xe0 (sommets, floats, sommets isolés, plages, cumuls des trois
+derniers, et un identifiant en 0xe0 propre au joueur), la liste des sommets isolés, celle des plages (début, nombre), les
+floats ; chaque bloc aligné sur 16 ; table de relocation de 11 u32 (0x10…0x60).
+
+### Ajouter une tête : `headswap.py` (approche « donneur »)
+
+Une tête PC va dans le bundle d'un joueur Switch existant (le donneur) : ses ebx et ses cheveux restent, seules les données
+changent : textures de visage (converties), maillage de base (niveau 1 du PC), morphs (sans le niveau 0 du PC, identifiant
+0xe0 du donneur). Le manifeste reçoit tailles et métadonnées (hash mmh3), la toc pointe vers les nouvelles données.
+`python3 headswap.py <analyse> <items.zip> <mod.fifamod> <sortie.zip> --pair 255001=246669 --base <mod.zip>`.
+Premier test : la tête 255001 du pack sur Saka. Ensuite : cheveux (MeshSet 9 → 7 flux), puis les 31 têtes sur des donneurs
+inutilisés et la base d'effectifs (`headassetid`).
 
 Un joueur est relié à son bundle de tête par la table `content/common/configs/bundlereftable/starhead_brt`
 (res `428ec9d4`, 1,6 Mio, dans `contentlaunchsb`) ; le FIFA Editor Tool la complète à l'installation. Ajouter une tête =
