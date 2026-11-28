@@ -4,7 +4,9 @@
 What a mod changes in assets the Switch game has too, under the same name:
   textures (res Texture): the chunk rebuilt in the Switch's layout (facepack2nx's way: the PC mips from the Switch's size down, swizzled
       for the Tegra X1), so its size, format and header stay the game's; skipped when the formats differ or the PC one is smaller
-  ebx: the PC asset as it is (EBX is the same on both platforms); the bundle's manifest gets the new size when it changes
+  ebx: only value edits. The PC asset is kept when its structure is the Switch one (partition, types and their signatures, imports,
+      instances, resource-reference offsets), with the Switch's resource ids put back (a PC RID names nothing on the Switch); the
+      bundle's manifest gets the new size when it changes. A texture's EBX stays the Switch's (it describes the Switch res/chunk).
 New data goes at the end of the small cas file the game always mounts (facepack2nx.CAS); the bundles of the superbundle .tocs and their
 own chunk tables point there. Not converted (reported): other res types (meshes, sounds...), assets the Switch game does not have, new
 bundles, legacy files (chunkfiles: xml, .big).
@@ -19,7 +21,7 @@ bundles, legacy files (chunkfiles: xml, .big).
 import argparse, os, re, struct, sys, zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import fbblocks, fbtoc, fetm, nxtex, bcresize
+import fbblocks, fbtoc, fetm, nxtex, bcresize, fbebx
 from facepack2nx import CAS, CAS_ID, tex_header, load_index
 
 TEXTURE = "6bde20ba"
@@ -47,6 +49,22 @@ def convert_texture(pch, pcd, nx):
     if k + nx["mips"] > pch["mips"]: raise Skip(f"PC {pch['mips']} mips, {k + nx['mips']} needed")
     levels = nxtex.linear_levels(pcd, pch["w"], pch["h"], bpb, pch["mips"])[k:k + nx["mips"]]
     return nxtex.nx_chain(levels, nx["w"], nx["h"], bpb)
+
+
+def convert_ebx(pc, sw):
+    """the PC EBX for the Switch, or Skip: same structure required, the Switch's RIDs kept"""
+    try: a, b = fbebx.Ebx(pc), fbebx.Ebx(sw)
+    except (ValueError, struct.error, IndexError): raise Skip("EBX illisible")
+    if a.partition != b.partition: raise Skip("autre partition (asset remplacé)")
+    if a.types != b.types or a.sigs != b.sigs: raise Skip("types différents (version PC)")
+    if a.imports != b.imports: raise Skip("imports différents")
+    if a.n_exported != b.n_exported or len(a.instances) != len(b.instances): raise Skip("instances différentes")
+    ra, rb = a.rids(), b.rids()
+    if [o for o, _ in ra] != [o for o, _ in rb]: raise Skip("références de ressources différentes")
+    for (o, _), (_, rid) in zip(ra, rb): a.set_rid(o, rid)
+    out = bytes(a.raw)
+    if out == bytes(sw): raise Skip("aucun changement une fois les RID du Switch remis")
+    return out
 
 
 def manifest_set_size(raw, kind, i, size):
@@ -137,8 +155,9 @@ def main():
             sw = game_item("ebx", n)
             if sw is None:
                 report.append((t, "ebx", n, "absent du jeu Switch" if ("ebx", n) not in in_game else "pas dans items.zip")); continue
-            pc = mod.data(e)
-            if pc[:4] != sw[:4] or pc[8:16] != sw[8:16]: report.append((t, "ebx", n, "en-tête EBX différent : non converti")); continue
+            if rtype.get(n) == TEXTURE: report.append((t, "ebx", n, "EBX de texture : celui du Switch est gardé")); continue
+            try: pc = convert_ebx(mod.data(e), sw)
+            except Skip as x: report.append((t, "ebx", n, f"ebx non converti : {x}")); continue
             ebx_ops[n] = pc
             same = len(pc) == len(sw)
             diff = sum(x != y for x, y in zip(pc, sw)) if same else None
