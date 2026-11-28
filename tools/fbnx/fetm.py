@@ -8,8 +8,8 @@
            then one more list: varint n + n x u64 (bundles... of the mod's own, 133 here)
   res      name, u8 flags, sha1[20], offset, stored, size, (0x04: u32 + name), bundle list,
            then u32 res type + u64 rid when the bundle list is not empty, 16 bytes res meta, (0x80: varint n + n x {u64, varint})
-  chunks   guid[16], sha1[20], u8 flags, (0x80: varint), then (0x20) offset, stored, size, 8 bytes (h32 + first mip...),
-           bundle list, (0x04: u32 handler); without 0x20 {u8, u32, varint, varint}
+  chunks   guid[16], sha1[20], u8 flags, u8, (0x10: offset, stored, size / else 2 varints), (0x08: varint range start),
+           (0x20: 8 bytes, h32 + first mip...), (0x80: bundle list), (0x02: u64 + legacy file name), (0x04: u32 handler)
   then the handler (legacy) entries, and the data: every item's stored blocks (fbblocks) at data base + offset, end to end.
 Offsets checked: the ebx, res and chunk data run end to end and finish exactly at the end of the file.
 """
@@ -87,25 +87,21 @@ class Mod:
         return e
 
     def _chunk(self, r):
+        # one layout for FC 26 (v2) and FC 27 (v3): guid, sha1, flags, u8, then by flag
+        #   0x10: offset, stored, size (the data is in this mod) / else two varints (data shared with another entry?)
+        #   0x08: varint (range start: where the texture's first kept mip begins)   0x20: 8 bytes (h32, first mip...)
+        #   0x80: bundle list   0x02: legacy file (u64 hash + name: chunkfiles, ui .dds...)   0x04: u32 handler
         c = {"id": r.raw(16).hex(), "sha1": r.raw(20).hex(), "flags": r.u8()}
-        if self.version < 3:   # FC 26: u8, off, stored, size, (0x20) 8 bytes, (0x80) bundles, (0x02) legacy file, (0x04) handler
-            f = c["flags"]; c["u8"] = r.u8(); c["off"] = r.vi(); c["stored"] = r.vi(); c["size"] = r.vi()
-            if f & 0x20: c["x"] = r.raw(8).hex()
-            c["bundles"] = self._bundles(r) if f & 0x80 else []
-            if f & 0x02: c["legacy_hash"] = r.raw(8).hex(); c["legacy"] = r.s7()
-            if f & 0x04: c["handler"] = r.raw(4).hex()
-            return c
-        c["first_mip"] = r.vi() if c["flags"] & 0x80 else None
-        if not c["flags"] & 0x20:   # a modified chunk: u8, then (0x10) its data, else two varints (data shared with another entry?)
-            c["u8"] = r.u8(); c["bundles"] = []
-            if c["flags"] & 0x10: c["off"] = r.vi(); c["stored"] = r.vi(); c["size"] = r.vi()
-            else: c["ref"] = (r.vi(), r.vi())
-            if c["flags"] & 0x02: c["legacy_hash"] = r.raw(8).hex(); c["legacy"] = r.s7()   # a legacy file (chunkfiles: xml, .big...)
-            if c["flags"] & 0x04: c["handler"] = r.raw(4).hex()
-            return c
-        c["off"] = r.vi(); c["stored"] = r.vi(); c["size"] = r.vi(); c["x"] = r.raw(8).hex()
-        c["bundles"] = self._bundles(r)
-        if c["flags"] & 0x04: c["handler"] = r.raw(4).hex()
+        f = c["flags"]
+        if f & ~0xFE: raise ValueError(f"chunk flags {f:#x} at {r.p:#x}")
+        c["u8"] = r.u8()
+        if f & 0x10: c["off"] = r.vi(); c["stored"] = r.vi(); c["size"] = r.vi()
+        else: c["ref"] = (r.vi(), r.vi())
+        if f & 0x08: c["range_start"] = r.vi()
+        if f & 0x20: c["x"] = r.raw(8).hex()
+        c["bundles"] = self._bundles(r) if f & 0x80 else []
+        if f & 0x02: c["legacy_hash"] = r.raw(8).hex(); c["legacy"] = r.s7()
+        if f & 0x04: c["handler"] = r.raw(4).hex()
         return c
 
     def data(self, e):
