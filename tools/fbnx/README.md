@@ -67,6 +67,22 @@ D'après le lecteur de Peanuts Native (`dm/gfx/tools/frostbite.py`, testé sur l
 ooz (décodeur Oodle libre, https://github.com/powzix/ooz) en bibliothèque partagée :
 `g++ -O2 -fPIC -shared -w -fpermissive -o libooz.so kraken_lib.cpp lzna.cpp bitknit.cpp ooz_api.cpp`, avec un
 `ooz_api.cpp` qui exporte `extern "C" int ooz_decompress(src, src_len, dst, dst_len)` (appel de `Kraken_Decompress`).
+Le tout est scripté : `sh ooz/build-ooz.sh . host` (PC) ou `sh ooz/build-ooz.sh OUT arm64` (téléphone, NDK 28.2 :
+`sse2neon.h` v1.8.0, MIT, inclus depuis `stdafx.h` à la place des en-têtes SSE ; c'est la libooz.so de Peanuts Nova,
+à côté de libzbicdec.so). `fc27probe.py` la charge par `$FBNX_OOZ`, sinon `libooz.so` à côté du script, sinon le nom nu (Android).
+
+## Kit modding complet (Peanuts Nova, `fc27probe.py kit`)
+
+Une seule extraction sur le téléphone, réutilisée pour tous les mods PC : `kit.zip` contient
+- `spans.bin` : les octets stockés (blocs Frostbite, Oodle) de tous les EBX, des res légères (pas les textures, maillages
+  ni sons), du manifeste de chaque bundle et des chunks legacy, bout à bout ; `spans.tsv.gz` dit ce qu'est chacun
+  (sorte, fichier cas, offset, taille stockée, position dans `spans.bin`, référence) ;
+- `files/…` : les fichiers de la RomFS hors `.cas` et `.toc`, jusqu'à 64 Mio ;
+- `legacy.tsv` et `legacy/…` : les collecteurs de fichiers legacy (`core/chunkfiles/*`, `*filecollector*`) décodés, les
+  chunks de niveau 1 (manifestes) trouvés par leurs GUID dans les tables de chunks des toc, puis les fichiers (niveau 2) ;
+- `tables.zip`, `index.tsv.gz` (les tables des archives et l'index complet de l'analyse) et un `README.txt`.
+Sur le PC, `fbkit.py` le lit (`info`, `ls`, `get`, `legacy`, ou `Kit(chemin).find(nom)` depuis Python).
+Le journal affiche `ooz: N / M collectors decode` : sans libooz, le kit est fait quand même, sans fichiers legacy.
 
 ## Têtes complètes PC → Switch (en cours, 28/11/2026)
 

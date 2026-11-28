@@ -25,7 +25,8 @@ def oodle(comp, size):
 def decode(d, off=0, stored=None, want=None):
     """the item's bytes and the stored bytes consumed (stops after `stored` bytes, or once `want` bytes are out)"""
     o, end, out = off, (off + stored if stored is not None else len(d)), bytearray()
-    while o < end and (want is None or len(out) < want):
+    while o + 8 <= end and (want is None or len(out) < want):
+        if not any(d[o:o + 8]): break   # padding after the last block
         n = struct.unpack_from(">I", d, o)[0] & 0xFFFFFF; codec = d[o + 4]; hi = d[o + 5]
         c = (hi & 0xF) << 16 | struct.unpack_from(">H", d, o + 6)[0]
         if hi & 0xF0 != 0x70: raise ValueError(f"bad block at {o:#x}: {bytes(d[o:o + 8]).hex()}")

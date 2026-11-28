@@ -24,10 +24,12 @@ fi
 # The on-device packer's stage: CPython 3.14, capstone, lz4, the translator (.NET NativeAOT), SPIRV-Tools, the pack worker
 STAGE="$HERE/stage-work"
 [ -f "$STAGE/stage/lib/libdmsh_xlate.so" ] || ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358" zsh "$SRC/peanuts/scripts/ondevice-stage.sh" "$STAGE" all
+# The Oodle decoder (ooz) for the modding kit's legacy files: lib/arm64-v8a/libooz.so in the APK (patch 0006)
+[ -f "$STAGE/stage/lib/libooz.so" ] || ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358" sh "$HERE/../fbnx/ooz/build-ooz.sh" "$STAGE/stage/lib" arm64
 
 cd "$SRC/android/app"
 echo "sdk.dir=$ANDROID_HOME" > local.properties
-./gradlew --no-daemon -PnxApp=peanuts -PnxAppId=nova "-PnxLabel=Peanuts Nova" -PnxVersion=0.1.9 -PnxVersionCode=114 \
+./gradlew --no-daemon -PnxApp=peanuts -PnxAppId=nova "-PnxLabel=Peanuts Nova" -PnxVersion=0.1.9 -PnxVersionCode=115 \
    -PnxPackStage="$STAGE/stage" -PnxCpu=cortex-a720+nosve apk
 mkdir -p "$HERE/dist"
 cp out/nxnative-android-peanuts.apk "$HERE/dist/peanuts-nova-0.1.9-a56.apk"

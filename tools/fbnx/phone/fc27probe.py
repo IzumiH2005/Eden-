@@ -13,9 +13,16 @@ small parts modding work needs, so nothing of the 31.8 GB game has to leave the 
       the stored bytes (still Oodle-compressed blocks) of every ebx / res whose name matches regex, and of the chunks their bundles list, as found in
       index.tsv.gz (made first when out has none): items/<kind>/<name>.blocks, each matching bundle's manifest (items/manifest/), items.tsv,
       and every RomFS file whose path (Data/..., Patch/...) matches, up to 64 MiB each: files/<path>
+  python fc27probe.py kit <game.nup | dump folder> <out folder>
+      kit.zip, what building mods needs from the game, made once per game update: tables.zip and index.tsv.gz (made first when out has none),
+      spans.bin with spans.tsv.gz (the stored bytes of every ebx, every res but meshes and other heavy types, every bundle's manifest, and the
+      legacy files: the chunks the ChunkFileCollector ebx name, found by decoding them with ooz), legacy.tsv, legacy/ (the decoded collectors and
+      their manifests), every small RomFS file but the .cas and .toc (files/<path>), README.txt
 
 The .nup is read with Peanuts Native's own reader (nup.py, beside this file, GPL-3.0-or-later), which needs a zstd module: Python 3.14's
-compression.zstd, else `pip install backports.zstd`. Frostbite formats after Peanuts Native's dm/gfx/tools/frostbite.py.
+compression.zstd, else `pip install backports.zstd`. Frostbite formats after Peanuts Native's dm/gfx/tools/frostbite.py. The kit decodes Oodle blocks with ooz
+(github.com/powzix/ooz, GPL-3.0) built as libooz.so exporting `int ooz_decompress(src, src_len, dst, dst_len)`: $FBNX_OOZ, libooz.so beside this file, or the
+APK's (lib/arm64-v8a/libooz.so); without it the kit has no legacy files.
 """
 import gzip, os, re, struct, sys, zipfile
 
@@ -244,12 +251,199 @@ def cmd_extract(src, out, rx):
     print(f"{len(seen)} items, {len(hit)} manifests -> {os.path.join(out, 'items.zip')}", flush=True)
 
 
+# ---- the modding kit
+HEAVY_RES = {"70c5cb3e", "49b156d4", "af105ca1", "4088bf7e", "f17ddabd", "675fa1b1", "ed27dbda", "85ac783d", "3568e2b7"}   # meshes, morphs, cloth, ... (5 GB)
+COLLECTOR_RX = re.compile(r"(^|/)chunkfiles/|filecollector", re.I)
+KIND = ("ebx", "res", "manifest", "legacy")
+_ooz = None
+
+def ooz():
+    """ooz_decompress through ctypes, or None"""
+    global _ooz
+    if _ooz is None:
+        import ctypes
+        _ooz = False
+        for p in (os.environ.get("FBNX_OOZ"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "libooz.so"), "libooz.so"):
+            if not p: continue
+            try: _ooz = ctypes.CDLL(p); break
+            except OSError: pass
+    return _ooz or None
+
+def blocks(d, want=None):
+    """a stored item's bytes: blocks {u32 BE size (low 24 bits), u8 codec (0 stored, 0x19 Oodle), u8 0x70 | stored size bits 16-19, u16 BE stored size}"""
+    import ctypes
+    o, out = 0, bytearray()
+    while o + 8 <= len(d) and (want is None or len(out) < want):
+        if not any(d[o:o + 8]): break   # padding after the last block
+        n = struct.unpack_from(">I", d, o)[0] & 0xFFFFFF; codec, hi = d[o + 4], d[o + 5]
+        c = (hi & 0xF) << 16 | struct.unpack_from(">H", d, o + 6)[0]
+        if hi & 0xF0 != 0x70: raise ValueError(f"bad block at {o:#x}")
+        blk = bytes(d[o + 8:o + 8 + c])
+        if codec == 0: out += blk[:n]
+        elif codec == 0x19:
+            dst = ctypes.create_string_buffer(n + 64)
+            if ooz().ooz_decompress(blk, len(blk), dst, n) != n: raise ValueError(f"ooz failed at {o:#x}")
+            out += dst.raw[:n]
+        else: raise ValueError(f"codec {codec:#x} at {o:#x}")
+        o += 8 + c
+    return bytes(out)
+
+def toc_chunks(d):
+    """the superbundle's own chunk table: {GUID (16 bytes, as manifests and ebx write it): (cas id, offset, stored size)}"""
+    if d[:4] != TOC_MAGIC or len(d) < TOC_BODY + 0x40: return {}
+    h = struct.unpack_from(">16I", d, TOC_BODY); out = {}
+    for k in range(h[5]):
+        e = TOC_BODY + h[4] + 20 * k
+        v, = struct.unpack_from(">I", d, e + 16); r = TOC_BODY + h[6] + 4 * (v & 0xFFFFFF)
+        out[bytes(d[e:e + 16][::-1])] = (bytes(d[r:r + 8]),) + struct.unpack_from(">II", d, r + 8)
+    return out
+
+def guids_in(d, known):
+    """the known GUIDs d holds, either byte order, in order of first appearance"""
+    out = {}
+    for i in range(len(d) - 15):
+        w = d[i:i + 16]
+        if w in known: out.setdefault(w, i)
+        elif w[::-1] in known: out.setdefault(w[::-1], i)
+    return list(out)
+
+def cmd_kit(src, out):
+    import concurrent.futures, time, collections
+    t0 = time.time(); idx = os.path.join(out, "index.tsv.gz")
+    if not os.path.isfile(idx) or not os.path.isfile(os.path.join(out, "tables.zip")):
+        print("no index.tsv.gz yet: reading the game's archives first", flush=True); cmd_all(src, out)
+    chunks = install_chunks(src); cas_names, cas_ix = [], {}
+    def ci(c):
+        if c not in cas_ix: cas_ix[c] = len(cas_names); cas_names.append(c)
+        return cas_ix[c]
+    # every span as one int: cas << 74 | offset << 34 | stored << 2 | kind (sorted, it is in reading order)
+    spans, ref, collectors, stat, seen_col = [], {}, [], collections.Counter(), set()
+    with gzip.open(idx, "rt") as f:
+        next(f)
+        for l in f:
+            r = l.rstrip("\n").split("\t")
+            if r[2] == "ebx": k = 0
+            elif r[2] == "res" and r[5] not in HEAVY_RES: k = 1
+            else: continue
+            spans.append(ci(r[6]) << 74 | int(r[7]) << 34 | int(r[8]) << 2 | k)
+            if k == 0 and COLLECTOR_RX.search(r[3]) and (r[6], r[7]) not in seen_col:
+                seen_col.add((r[6], r[7])); collectors.append((r[3], r[6], int(r[7]), int(r[8])))
+    collectors.sort(key=lambda c: (not c[0].startswith("core/chunkfiles/"), c[0]))
+    print(f"{len(spans)} ebx and res rows, {len(collectors)} file collectors", flush=True)
+    G = {}   # every superbundle chunk: GUID -> (cas file, offset, stored size); Patch after Data, so a patched chunk wins
+    for t in tocs(src):
+        d = src.read(t)
+        for bi, ents in enumerate(toc_bundles(d, t)):
+            cid, off, size = ents[0]; key = ci(cas_rel(cid, chunks)) << 74 | off << 34 | size << 2 | 2
+            spans.append(key); ref[key] = f"{t}~{bi}"
+        for g, (cid, off, size) in toc_chunks(d).items():
+            try: G[g] = (cas_rel(cid, chunks), off, size)
+            except KeyError: pass
+    print(f"{len(G)} superbundle chunks", flush=True)
+    # legacy files: the GUIDs the collectors name (their manifest chunks), then the GUIDs those name (the files' chunks)
+    leg_rows, leg_files, cap = [], {}, 2 << 30
+    lib = ooz()
+    if not lib: print("WARNING: no Oodle decoder (libooz.so): the kit has no legacy files", flush=True)
+    else:
+        def fetch(cas, off, size):
+            with src.open(cas) as f: f.seek(off); return f.read(size)
+        ok = 0
+        for name, cas, off, size in collectors[:50]:
+            try: blocks(fetch(cas, off, size)); ok += 1
+            except Exception: pass
+        print(f"ooz: {ok} / {min(50, len(collectors))} collectors decode", flush=True)
+        level, seen, tot = [], set(), 0
+        for name, cas, off, size in collectors:
+            try: d = blocks(fetch(cas, off, size))
+            except Exception as e: print(f"{name} ({cas} @{off}): {e}", flush=True); continue
+            if d: leg_files[f"legacy/ebx/{name.replace('/', '~')}~{off}.ebx"] = d
+            for g in guids_in(d, G):
+                if g not in seen: seen.add(g); level.append((g, 1, name))
+        while level:
+            g, lv, parent = level.pop(0)
+            cas, off, size = G[g]
+            if size > 256 << 20 or tot + size > cap: leg_rows.append((g.hex(), lv, parent, cas, off, size, "skipped (size)")); continue
+            tot += size; key = ci(cas) << 74 | off << 34 | size << 2 | 3; spans.append(key); ref[key] = g.hex()
+            note = ""
+            if lv == 1:
+                try:
+                    d = blocks(fetch(cas, off, size), want=32 << 20)
+                    note = f"decoded {len(d)}"
+                    if len(d) <= 16 << 20:
+                        leg_files[f"legacy/chunk/{g.hex()}.bin"] = d
+                        for g2 in guids_in(d, G):
+                            if g2 not in seen: seen.add(g2); level.append((g2, 2, g.hex()))
+                except Exception as e: note = f"not decoded: {e}"
+            leg_rows.append((g.hex(), lv, parent, cas, off, size, note))
+        print(f"legacy: {len(collectors)} collectors, {sum(1 for r in leg_rows if r[1] == 1)} manifests, {sum(1 for r in leg_rows if r[1] == 2)} file chunks, {tot >> 20} MiB", flush=True)
+    spans.sort()
+    uniq, last = [], None
+    for s in spans:
+        if s >> 34 != last: uniq.append(s); last = s >> 34
+    spans = uniq; total = len(spans)
+    for s in spans: stat[KIND[s & 3]] += (s >> 2) & 0xFFFFFFFF
+    print("kit: " + ", ".join(f"{k} {v >> 20} MiB" for k, v in stat.items()), flush=True)
+    print(f"progress 0 {total} kit", flush=True)
+    batches, cur, cur_n = [], [], 0   # reading jobs: runs of one cas file, about 16 MiB each
+    for s in spans:
+        if cur and (cur[0] >> 74 != s >> 74 or cur_n > 16 << 20): batches.append(cur); cur, cur_n = [], 0
+        cur.append(s); cur_n += (s >> 2) & 0xFFFFFFFF
+    if cur: batches.append(cur)
+    def read(batch):
+        out = []
+        with src.open(cas_names[batch[0] >> 74]) as f:
+            for s in batch:
+                f.seek((s >> 34) & 0xFFFFFFFFFF); out.append(f.read((s >> 2) & 0xFFFFFFFF))
+        return batch, out
+    zp = os.path.join(out, "kit.zip"); tsv = os.path.join(out, "spans.tsv.gz"); done = pos = 0
+    workers = max(1, min(8, os.cpu_count() or 1))
+    with zipfile.ZipFile(zp, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
+        with z.open("spans.bin", "w", force_zip64=True) as w, gzip.open(tsv, "wt") as t, concurrent.futures.ThreadPoolExecutor(workers) as ex:
+            t.write("kind\tcas\toffset\tstored\tpos\tref\n")
+            pend = collections.deque(); it = iter(batches)
+            def fill():
+                while len(pend) < 2 * workers:
+                    b = next(it, None)
+                    if b is None: return
+                    pend.append(ex.submit(read, b))
+            fill()
+            while pend:
+                batch, datas = pend.popleft().result(); fill()
+                for s, b in zip(batch, datas):
+                    w.write(b)
+                    t.write(f"{KIND[s & 3]}\t{cas_names[s >> 74]}\t{(s >> 34) & 0xFFFFFFFFFF}\t{len(b)}\t{pos}\t{ref.get(s, '')}\n"); pos += len(b)
+                done += len(batch)
+                print(f"progress {done} {total} kit", flush=True)
+        z.write(tsv, "spans.tsv.gz"); os.remove(tsv)
+        z.write(os.path.join(out, "tables.zip"), "tables.zip"); z.write(idx, "index.tsv.gz")
+        z.writestr("legacy.tsv", "guid\tlevel\tparent\tcas\toffset\tstored\tnote\n" + "".join("\t".join(map(str, r)) + "\n" for r in leg_rows))
+        for n, d in leg_files.items(): z.writestr(n, d, zipfile.ZIP_DEFLATED)
+        nf = 0
+        for rel, size, _ in src.files():
+            if (rel.startswith("Data/") or rel.startswith("Patch/")) and not rel.endswith((".cas", ".toc")) and size <= 64 << 20:
+                z.writestr(f"files/{rel}", src.read(rel), zipfile.ZIP_DEFLATED); nf += 1
+        z.writestr("README.txt", f"""Kit de modding Peanuts Nova ({src.desc})
+fc27probe kit, {time.strftime('%Y-%m-%d %H:%M')}
+
+spans.bin      the stored bytes (Frostbite blocks, Oodle) of every span, end to end; spans.tsv.gz says what each is:
+               kind (ebx, res, manifest, legacy), cas file, offset and stored size in it, pos in spans.bin, ref (manifest: toc~bundle; legacy: chunk GUID)
+index.tsv.gz   every bundle item (toc, bundle, kind, name, size, res type, cas, offset, stored): an ebx or res is found in spans.bin by its cas and offset
+tables.zip     listing.tsv, layout.toc files and every superbundle .toc
+legacy.tsv     the chunks the ChunkFileCollector ebx name (level 1: their manifests; level 2: the files' chunks); legacy/ the decoded collectors and manifests
+files/         every RomFS file but the .cas and .toc, up to 64 MiB
+Not in the kit: bundle chunks (texture and mesh data), res types {' '.join(sorted(HEAVY_RES))}
+""")
+    print(f"{nf} RomFS files", flush=True)
+    print(f"progress {total} {total} kit", flush=True)
+    print(f"done: {total} spans, {pos >> 20} MiB, {time.time() - t0:.0f} s -> {zp}", flush=True)
+
+
 def main():
-    if len(sys.argv) < 4 or sys.argv[1] not in ("tables", "index", "all", "extract") or (sys.argv[1] == "extract" and len(sys.argv) < 5):
+    if len(sys.argv) < 4 or sys.argv[1] not in ("tables", "index", "all", "extract", "kit") or (sys.argv[1] == "extract" and len(sys.argv) < 5):
         sys.exit(__doc__)
     src = Source(sys.argv[2]); print(src.desc, flush=True)
     {"tables": lambda: cmd_tables(src, sys.argv[3]), "index": lambda: cmd_index(src, sys.argv[3]), "all": lambda: cmd_all(src, sys.argv[3]),
-     "extract": lambda: cmd_extract(src, sys.argv[3], sys.argv[4])}[sys.argv[1]]()
+     "extract": lambda: cmd_extract(src, sys.argv[3], sys.argv[4]), "kit": lambda: cmd_kit(src, sys.argv[3])}[sys.argv[1]]()
 
 
 if __name__ == "__main__":
