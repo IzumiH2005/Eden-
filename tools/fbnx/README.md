@@ -77,7 +77,7 @@ Comparé sur Bukayo Saka (sa tête du jeu Switch, `var_0`, et celle du pack PC, 
 | EBX (toutes les déclarations d'assets) | RIFF `EBX`/`EBXD` | **identique** (mêmes tailles, mêmes structures) | aucune, sauf noms et références |
 | Maillage de base (`gpudeformbasemeshasset`, res `ed27dbda`) | 2 niveaux de détail | 1 seul : **le niveau 1 du PC, octet pour octet de même format** | copier le niveau 1 du PC comme niveau 0 |
 | Morphs (`headmorphblend*`, res `675fa1b1`) | 4 niveaux, encodage dense (une plage par niveau) | 3 niveaux (ceux du PC moins le premier), encodage creux (plages + sommets isolés) | retirer le niveau 0 ; l'en-tête (9 tableaux de 4 u32 par niveau, 2 listes, données float32) accepte les deux encodages |
-| Cheveux, haircap (`MeshSet`, res `49b156d4`) | en-tête, puis par niveau : sommets (un flux par attribut), indices 16 bits | **même en-tête champ pour champ** | 9 flux → 7 : le PC a 8 influences d'os (le 2e groupe de 4 est toujours vide), la Switch 4 ; ajuster déclarations, tailles, offset du niveau 1, constantes 0x784→0x785 et 0x338→0x32C, nombre max d'influences 8→4 |
+| Cheveux, haircap (`MeshSet`, res `49b156d4`) | en-tête, puis par niveau : sommets (un flux par attribut), indices 16 bits | **même en-tête champ pour champ** | fait (`headswap.convert_meshset`) : 9 flux → 7 (le PC a 8 influences d'os, la Switch 4 ; certains maillages PC sont déjà à 7 flux), voir plus bas |
 | Textures | BC 1024² | BC 512² block-linear | fait (`facepack2nx.py`) |
 
 Les métadonnées de res du manifeste (16 octets) : `{u32 offset de la table de relocation, u32 sa taille, 8 octets}` ;
@@ -104,8 +104,25 @@ Une tête PC va dans le bundle d'un joueur Switch existant (le donneur) : ses eb
 changent : textures de visage (converties), maillage de base (niveau 1 du PC), morphs (sans le niveau 0 du PC, identifiant
 0xe0 du donneur). Le manifeste reçoit tailles et métadonnées (hash mmh3), la toc pointe vers les nouvelles données.
 `python3 headswap.py <analyse> <items.zip> <mod.fifamod> <sortie.zip> --pair 255001=246669 --base <mod.zip>`.
-Premier test : la tête 255001 du pack sur Saka. Ensuite : cheveux (MeshSet 9 → 7 flux), puis les 31 têtes sur des donneurs
+Premier test : la tête 255001 du pack sur Saka, puis avec ses cheveux. Ensuite : les 31 têtes sur des donneurs
 inutilisés et la base d'effectifs (`headassetid`).
+
+MeshSet (cheveux, haircap) PC → Switch (`convert_meshset`), vérifié sur les cheveux 192505 présents des deux côtés :
+- en-tête de taille round16(relocs), table de relocation à l'offset donné par les métadonnées ; entrées et pointeurs
+  relatifs à 0x10. Le nom complet (chemin + nom) est pointé en 0x68/0x70, et « Mesh:… _lodN » par chaque niveau ;
+  renommer = réécrire ces chaînes à la fin de l'en-tête et déplacer la table de relocation.
+- hash djb2-xor (`h = (h*33) ^ c`, graine 5381) : 0x78 = nom complet, niveau +0xb0 = nom complet + `_lodN`,
+  section +0x154 = matériau. 0xa4 : 0x784 → 0x785.
+- sommets en SoA (un flux par attribut, collés ; seul le format 25 est aligné sur 8 ; total arrondi à 16), indices u16
+  arrondis à 16 puis les sommets. Flux PC (usages) 1, 2, 3, 4, 5, 30, 33, 34, 52 → Switch 1, 2, 4, 30, 33, 34, 52.
+- par section (pas 0x170) : +0x2e 0x338 → 0x32c, déclarations A (+0x80) et B (+0xe4 = A + l'entrée (21, 3, 12)),
+  16 × {usage, format, 0, flux}, **entrées vides `00 00 FF 00`**, strides en +0x40, nombres en +0x60 ; +0x15a = max
+  d'influences (≤ 4). Les floats en +0x68 et l'identifiant en +0x148 restent ceux du PC.
+- un maillage n'est remplacé que si ses niveaux et matériaux sont ceux du donneur, sinon celui du donneur reste.
+
+Textures de cheveux : formes différentes (PC 1024 × 256 ; Switch 512² pour `color` en BC3, 256² pour `coeff` en BC7).
+`bcresize.py` garde l'en-tête et la taille du chunk Switch et étire chaque niveau PC de même largeur : BC1/BC3 sans perte
+sur les blocs (index de lignes recopiés), BC7 décodé (Pillow) puis réencodé en mode 6 (≈ 50 dB sur la texture `coeff`).
 
 Un joueur est relié à son bundle de tête par la table `content/common/configs/bundlereftable/starhead_brt`
 (res `428ec9d4`, 1,6 Mio, dans `contentlaunchsb`) ; le FIFA Editor Tool la complète à l'installation. Ajouter une tête =

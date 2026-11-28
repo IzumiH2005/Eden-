@@ -30,7 +30,7 @@ try:
 except ImportError:
     raise SystemExit("pip install mmh3")
 
-MORPH, BASEMESH, TEXTURE = 0x675FA1B1, 0xED27DBDA, 0x6BDE20BA
+MORPH, BASEMESH, TEXTURE, MESHSET = 0x675FA1B1, 0xED27DBDA, 0x6BDE20BA, 0x49B156D4
 
 
 def res_hash(data):
@@ -71,12 +71,147 @@ def convert_morph(pc, ident):
     return bytes(out), reloc, 0x2C
 
 
+def name_hash(s):
+    """the MeshSet's name hashes (djb2, xor variant)"""
+    h = 5381
+    for c in s.encode(): h = ((h * 33) ^ c) & 0xFFFFFFFF
+    return h
+
+
+# vertex streams, PC (layout A, 8 bone influences) -> Switch (4): (usage, format, size); the Switch keeps the PC's usage 2 stream
+# and puts the PC's usage 5 stream as its usage 4; 30 (color), 33 and 34 (uv) and 52 are the same.  Streams follow each other, the
+# 8 byte ones of format 25 start on 8 bytes.
+PC_DECL = [(1, 3, 12), (2, 23, 8), (3, 23, 8), (4, 13, 4), (5, 13, 4), (30, 13, 4), (33, 6, 4), (34, 6, 4), (52, 25, 8)]
+NX_DECL = [(1, 3, 12), (2, 23, 8), (4, 13, 4), (30, 13, 4), (33, 6, 4), (34, 6, 4), (52, 25, 8)]
+NX_FROM = [0, 1, 4, 5, 6, 7, 8]          # the PC stream each Switch stream takes
+EXTRA = (21, 3, 12)                      # declaration B: one more stream (not in the buffer)
+
+
+def _streams(vb, decl, nv):
+    out, o = [], 0
+    for u, f, sz in decl:
+        if f == 25: o = (o + 7) & ~7
+        out.append(vb[o:o + sz * nv]); o += sz * nv
+    return out
+
+
+def _decl(d, at, decl):
+    """a declaration: 16 x {usage, format, offset, stream}, 16 x u16 strides, {count, count, 0, 0}"""
+    struct.pack_into("<64B", d, at, *([0, 0, 0xFF, 0] * 16))   # unused entries as the game writes them
+    for k, (u, f, sz) in enumerate(decl): struct.pack_into("<4B", d, at + 4 * k, u, f, 0, k)
+    struct.pack_into("<16H", d, at + 0x40, *([sz for u, f, sz in decl] + [0] * (16 - len(decl))))
+    struct.pack_into("<4B", d, at + 0x60, len(decl), len(decl), 0, 0)
+
+
+def _rename(h, rel, rsz, new):
+    """give the MeshSet the full name `new` (path/name, e.g. the donor's): its strings ('Mesh:<name>_lodN', '<name>') are written
+    again after the header, before the relocation table, and the pointers into them moved (pointers and relocation entries count from
+    0x10).  Returns (header, reloc offset)."""
+    old = _fullname(h)
+    if old == new: return h, rel
+    if len(old) == len(new): return bytearray(bytes(h).replace(old.encode(), new.encode())), rel
+    po, pn = old.rfind("/") + 1, new.rfind("/") + 1
+    block, at = bytearray(), {}
+    def place(s):
+        if s not in at: at[s] = len(block); block.extend(s.encode() + b"\0")
+        return at[s]
+    moves = []
+    for x in struct.unpack_from(f"<{rsz // 4}I", h, rel):
+        p = x + 0x10; t = struct.unpack_from("<Q", h, p)[0] + 0x10
+        if not 0x10 <= t < rel: continue
+        a = t
+        while a > 0 and 0x20 <= h[a - 1] < 0x7F: a -= 1
+        e = h.index(b"\0", t); st = bytes(h[a:e]).decode("latin-1")
+        i = st.find(old)
+        if i < 0: continue
+        o = t - a
+        if o <= i: no = o
+        elif o == i + po: no = i + pn
+        elif o == i + len(old): no = i + len(new)
+        else: raise ValueError(f"MeshSet: pointer inside a name at {o}")
+        moves.append((p, st.replace(old, new), no))
+    if not moves: raise ValueError("MeshSet: no name pointers")
+    for p, st, no in moves: struct.pack_into("<Q", h, p, rel + place(st) + no - 0x10)
+    _pad16(block)
+    return bytearray(h[:rel]) + block + h[rel:rel + rsz], rel + len(block)
+
+
+def convert_meshset(pc, meta, name=None):
+    """a PC MeshSet res (layout A: LOD table at 0x30 -> 0xd0, 9 vertex streams) -> the Switch's.
+    meta: its 16 byte manifest meta (reloc table offset, size, data size).  name: the full name to give it (the donor's, e.g.
+    'content/character/player/.../var_0/hair_<id>_0_0_mesh'); the name hashes follow.  Returns (data, meta)."""
+    rel, rsz, dsize = struct.unpack("<IIQ", meta)
+    hsize = len(pc) - dsize
+    if hsize != (rel + rsz + 15) & ~15: raise ValueError("MeshSet: header size")
+    if struct.unpack_from("<Q", pc, 0x30)[0] != 0xD0: raise ValueError("MeshSet: not layout A (the FC 27 one)")
+    h = bytearray(pc[:hsize]); data = pc[hsize:]
+    full = name or _fullname(h)
+    if name:
+        h, rel = _rename(h, rel, rsz, name); _pad16(h)
+    lods = [p for p in struct.unpack_from("<7Q", h, 0x30) if p]
+    struct.pack_into("<I", h, 0x78, name_hash(full))
+    if struct.unpack_from("<I", h, 0xA4)[0] == 0x784: struct.pack_into("<I", h, 0xA4, 0x785)
+    out = bytearray()
+    for li, L in enumerate(lods):
+        nsec, = struct.unpack_from("<I", h, L + 0x18); sp, = struct.unpack_from("<Q", h, L + 0x1C)
+        ib, vb = struct.unpack_from("<II", h, L + 0x68); doff, = struct.unpack_from("<I", h, L + 0x90)
+        if doff == 0xFFFFFFFF: raise ValueError("MeshSet: LOD data in a chunk")
+        nvs, lays = set(), set()
+        for s in range(nsec):
+            a = sp + 0x170 * s
+            decl = [struct.unpack_from("<4B", h, a + 0x80 + 4 * k) for k in range(h[a + 0xE0])]
+            uf = [(u, f) for u, f, o, st in decl]
+            if uf == [(u, f) for u, f, sz in PC_DECL]: lay = (PC_DECL, NX_FROM)
+            elif uf == [(u, f) for u, f, sz in NX_DECL]: lay = (NX_DECL, range(len(NX_DECL)))   # 4 influences: already the Switch's
+            else: raise ValueError(f"MeshSet: vertex declaration {decl}")
+            lays.add((tuple(lay[0]), tuple(lay[1])))
+            nvs.add(struct.unpack_from("<I", h, a + 0x3C)[0])
+            if struct.unpack_from("<H", h, a + 0x2E)[0] == 0x338: struct.pack_into("<H", h, a + 0x2E, 0x32C)
+            _decl(h, a + 0x80, NX_DECL); _decl(h, a + 0xE4, NX_DECL + [EXTRA])
+            if struct.unpack_from("<H", h, a + 0x15A)[0] > 4: struct.pack_into("<H", h, a + 0x15A, 4)
+        if len(nvs) != 1 or len(lays) != 1: raise ValueError("MeshSet: sections with different vertex counts or layouts")
+        nv = nvs.pop(); src, take = lays.pop()
+        ibd = data[doff:doff + ib]
+        vbd = data[doff + ((ib + 15) & ~15):][:vb]
+        if len(vbd) < sum(sz for u, f, sz in src) * nv: raise ValueError("MeshSet: vertex buffer cut short")
+        ps = _streams(vbd, src, nv)
+        nvb = bytearray()
+        for (u, f, sz), k in zip(NX_DECL, take):
+            if f == 25:
+                while len(nvb) % 8: nvb.append(0)
+            nvb += ps[k]
+        _pad16(nvb)
+        while len(out) % 16: out.append(0)
+        struct.pack_into("<I", h, L + 0x6C, len(nvb)); struct.pack_into("<I", h, L + 0x90, len(out))
+        struct.pack_into("<I", h, L + 0xB0, name_hash(full + f"_lod{li}"))
+        out += ibd; _pad16(out); out += nvb
+    return bytes(h) + bytes(out), struct.pack("<IIQ", rel, rsz, len(out))
+
+
+def mesh_shape(h):
+    """per LOD, the sections' material hashes: two MeshSets of the same shape fit the same MeshSet ebx"""
+    out = []
+    for L in [p for p in struct.unpack_from("<7Q", h, 0x30) if p]:
+        nsec, = struct.unpack_from("<I", h, L + 0x18); sp, = struct.unpack_from("<Q", h, L + 0x1C)
+        out.append(tuple(struct.unpack_from("<I", h, sp + 0x170 * k + 0x154)[0] for k in range(nsec)))
+    return out
+
+
+def _fullname(h):
+    """the mesh's full name: the last string of the header's name block (after the 'Mesh:..._lodN' ones)"""
+    m = list(re.finditer(rb"content/[ -~]+?(?=\0)", bytes(h)))
+    names = [x.group().decode() for x in m if not re.search(r"_lod\d+$", x.group().decode())]
+    if not names: raise ValueError("MeshSet: no name")
+    return names[-1]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("analysis"); ap.add_argument("items"); ap.add_argument("mod"); ap.add_argument("out")
     ap.add_argument("--pair", action="append", required=True, help="SRC=DONOR player ids")
     ap.add_argument("--base"); ap.add_argument("--name", default="FC27 Visages PC")
     ap.add_argument("--tocs", default="Patch,Data")
+    ap.add_argument("--no-hair", dest="hair", action="store_false", help="keep the donor's hair (mesh and textures)")
     a = ap.parse_args()
     tocsel = a.tocs.split(",")
     mod = fetm.Mod(a.mod)
@@ -121,7 +256,7 @@ def main():
         if not bundles: raise SystemExit(f"{donor}: its head bundle is not in items.zip")
         new_res = {}    # donor res name -> (data, meta)
         new_chunk = {}  # donor chunk GUID -> data
-        report = []
+        report = []; hair_ok, hair_tex, done_tex = set(), [], set()
         for t, bi in bundles:
             items = fbtoc.read_block(toc(t), bi)
             if items[0][0] == CAS_ID:   # already rewritten by an earlier mod of these tools
@@ -136,6 +271,18 @@ def main():
                 if n in new_res: continue
                 base_name = n.rsplit("/", 1)[-1]
                 game = fbblocks.decode(z.read(res_item[n]))[0] if n in res_item else None
+                if r["type"] == MESHSET and re.fullmatch(rf"(hair|haircap)_{donor}_0_0_mesh", base_name) and a.hair:
+                    if game is None: raise SystemExit(f"{n}: not in items.zip")
+                    try: e = pc(base_name.replace(donor, src, 1))
+                    except SystemExit: report.append(f"{base_name}: no PC mesh, the donor's stays"); continue
+                    if mesh_shape(mod.data(e)) != mesh_shape(game):
+                        report.append(f"{base_name}: LODs or materials differ from the donor's, the donor's stays"); continue
+                    d, meta = convert_meshset(mod.data(e), bytes.fromhex(e["meta"]), name=_fullname(game))
+                    new_res[n] = (d, meta); hair_ok.add(base_name.split("_")[0])
+                    report.append(f"{base_name}: {r['size']} -> {len(d)} bytes")
+                    continue
+                if r["type"] == TEXTURE and re.fullmatch(rf"hair_{donor}_0_0_(color|coeff)", base_name) and a.hair:
+                    hair_tex.append((n, r, base_name, game)); continue
                 if r["type"] == TEXTURE and re.fullmatch(rf"face_{donor}_0_0_(color|normal|specmask)", base_name):
                     if game is None: raise SystemExit(f"{n}: not in items.zip")
                     nx = tex_header(game); e = pc(base_name.replace(donor, src, 1)); ph = tex_header(mod.data(e))
@@ -158,6 +305,18 @@ def main():
                     if d[8:12] != game[8:12]: raise SystemExit(f"{n}: morph kind differs")
                     new_res[n] = (d, struct.pack("<II", rel, rsz) + res_hash(d))
                     report.append(f"{base_name}: {r['size']} -> {len(d)} bytes")
+            # hair textures go with the PC hair mesh only
+            for n, r, base_name, game in hair_tex:
+                if "hair" not in hair_ok or n in done_tex: continue
+                done_tex.add(n)
+                if game is None: raise SystemExit(f"{n}: not in items.zip")
+                nx = tex_header(game)
+                try: e = pc(base_name.replace(donor, src, 1))
+                except SystemExit: report.append(f"{base_name}: no PC texture"); continue
+                ph = tex_header(mod.data(e))
+                new_chunk[nx["chunk"]] = convert_texture(ph, mod.data(mod.chunk_by_id[ph["chunk"]]), nx)
+                report.append(f"{base_name}: texture {nx['w']}x{nx['h']}")
+            hair_tex.clear()
             # sanity: the hash rule on the game's own res
             for r in man.res:
                 n = r["name"].lower()

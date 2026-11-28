@@ -19,7 +19,7 @@ bundles, legacy files (chunkfiles: xml, .big).
 import argparse, os, re, struct, sys, zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import fbblocks, fbtoc, fetm, nxtex
+import fbblocks, fbtoc, fetm, nxtex, bcresize
 from facepack2nx import CAS, CAS_ID, tex_header, load_index
 
 TEXTURE = "6bde20ba"
@@ -38,7 +38,10 @@ def convert_texture(pch, pcd, nx):
     if pch["format"] != nx["format"]: raise Skip(f"format PC {pch['format']:#x}, Switch {nx['format']:#x}")
     bpb = bytes_per_block(pch)
     if bpb not in (8, 16): raise Skip(f"{bpb} bytes per block")
-    if pch["w"] < nx["w"] or pch["w"] % nx["w"] or pch["h"] * nx["w"] != nx["h"] * pch["w"]:
+    if pch["h"] * nx["w"] != nx["h"] * pch["w"]:   # another shape (hair): each level stretched to the Switch's
+        try: return bcresize.convert(pch, pcd, nx, bpb)
+        except bcresize.Skip as e: raise Skip(str(e))
+    if pch["w"] < nx["w"] or pch["w"] % nx["w"]:
         raise Skip(f"PC {pch['w']}x{pch['h']}, Switch {nx['w']}x{nx['h']}")
     k = (pch["w"] // nx["w"]).bit_length() - 1
     if k + nx["mips"] > pch["mips"]: raise Skip(f"PC {pch['mips']} mips, {k + nx['mips']} needed")
