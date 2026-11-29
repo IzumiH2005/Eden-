@@ -64,6 +64,10 @@ def convert_ebx(pc, sw):
     if a.n_exported != b.n_exported or len(a.instances) != len(b.instances):
         # instances added or removed (cameras a mod adds): the PC asset whole is fine when nothing in it names a resource
         if ra or rb: raise Skip("instances différentes")
+        # other partitions import this one's instances by GUID: one the Switch has and the PC lacks leaves a dangling
+        # reference, and the match never finishes loading
+        lost = set(b.guids()) - set(a.guids())
+        if lost: raise Skip(f"instances différentes ({len(lost)} instance(s) du Switch absente(s) sur PC)")
         return bytes(a.raw)
     if [o for o, _ in ra] != [o for o, _ in rb]: raise Skip("références de ressources différentes")
     for (o, _), (_, rid) in zip(ra, rb): a.set_rid(o, rid)
