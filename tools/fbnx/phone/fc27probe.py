@@ -379,9 +379,18 @@ def cmd_kit(src, out):
             if d: keep(f"legacy/ebx/{name.replace('/', '~')}~{off}.ebx", d)
             for g in guids_in(d, G):
                 if g not in seen: seen.add(g); level.append((g, 1, name))
-        n_done = 0
+        # the cap goes to what modding needs first: the core collector (the squad database and the
+        # locale tables), then each collector's Patch chunks (they override the base ones), and the
+        # cfc_gamemodes UI pictures (minifaces, crests) last
+        def rank(col): return (0 if col.endswith("core/chunkfiles/chunkfilecollector") else
+                               1 if "/saga" in col or "/launch/" in col or "/muse/" in col else 2)
+        col_of, n_done, ranked = {}, 0, False
         while level:
+            if level[0][1] == 2 and not ranked:   # every manifest is read: order the files' chunks
+                level = collections.deque(sorted(level, key=lambda e: (rank(col_of.get(e[2], "")), not G[e[0]][0].startswith("Patch"), G[e[0]][2])))
+                ranked = True
             g, lv, parent = level.popleft(); n_done += 1; lnote(n_done, n_done + len(level))
+            if lv == 1: col_of[g.hex()] = parent
             cas, off, size = G[g]
             if size > 256 << 20 or tot + size > cap: leg_rows.append((g.hex(), lv, parent, cas, off, size, "skipped (size)")); continue
             tot += size; key = ci(cas) << 74 | off << 34 | size << 2 | 3; spans.append(key); ref[key] = g.hex()
