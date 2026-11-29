@@ -53,8 +53,9 @@ class Kit:
         return None
 
     def manifest(self, toc, bundle):
+        """the bundle's manifest as the cas stores it (uncompressed: u32 BE length, then the body), or None"""
         k = self.refs.get(("manifest", f"{toc}~{bundle}"))
-        return None if k is None else fbblocks.decode(self.raw(*k))[0]
+        return None if k is None else self.raw(*k)
 
     def legacy(self):
         with self.z.open("legacy.tsv") as f:

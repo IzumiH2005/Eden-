@@ -47,3 +47,16 @@ Analyse du premier kit complet (3,5 Go), produit par fc27probe sur le téléphon
 
   Dans chaque groupe, les chunks Patch passent avant ceux de Data.
 - Les manifests de niveau 1 ne contiennent pas de chemins. Les noms y semblent hachés, et leurs entrées (28 octets) sont triées sur une valeur de 64 bits croissante.
+
+## Convertir des mods PC avec le kit
+
+`fifamod2nx.py --kit <kit.zip> --cas <items.zip ou cas_01.cas> <sortie.zip> <mod.fifamod>...` lit l'index, les manifests,
+les ebx/res et les tables directement dans le kit. Seul le `cas_01.cas` d'origine (commentaryfull_eng_us, celui où les mods
+sont écrits) vient d'ailleurs : le kit ne garde pas les fichiers .cas.
+
+- Ce que le kit couvre : tous les ebx (les caméras et les réglages par stade d'eSIM en profitent), les textures et les
+  chunks qu'il a extraits.
+- Ce qu'il ne couvre pas : les res lourdes non extraites (MeshSet 49b156d4, 675fa1b1, ed27dbda), qui demandent toujours un
+  « Extract items » de ces types.
+- Un ebx dont le mod ajoute ou retire des instances (les caméras) est repris entier depuis le PC quand partition, types,
+  signatures et imports sont identiques et qu'aucune instance ne nomme de ressource ; la taille du manifest suit.
