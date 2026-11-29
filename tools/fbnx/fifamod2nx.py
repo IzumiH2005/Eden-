@@ -70,6 +70,10 @@ def convert_ebx(pc, sw):
         if lost: raise Skip(f"instances différentes ({len(lost)} instance(s) du Switch absente(s) sur PC)")
         return bytes(a.raw)
     if [o for o, _ in ra] != [o for o, _ in rb]: raise Skip("références de ressources différentes")
+    # same instances but arrays of another length: the Switch keeps its own settings there (the PC pitch grass has 2
+    # entries where the Switch has 3), and a match using the PC file never finishes loading
+    if a.boxed_off - a.array_off != b.boxed_off - b.array_off or len(a.raw) != len(sw):
+        raise Skip("tableaux de taille différente (réglages propres au Switch)")
     for (o, _), (_, rid) in zip(ra, rb): a.set_rid(o, rid)
     out = bytes(a.raw)
     if out == bytes(sw): raise Skip("aucun changement une fois les RID du Switch remis")
