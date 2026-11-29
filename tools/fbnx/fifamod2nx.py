@@ -19,6 +19,9 @@ bundles, legacy files (chunkfiles: xml, .big).
   items.zip:       Peanuts Nova's "Extract items" output for these assets (and files/<facepack2nx.CAS>)
   --base:          a mod zip made by these tools (facepack2nx, this) to build on: its cas and tocs are the starting point, so one mod
                    holds both (two mods shipping the same cas and tocs would hide each other)
+  --set EBX@OFF=VAL[,OFF=VAL...]: write float32 values in the game's own ebx (payload offsets), no PC mod needed; e.g. the crowd's
+                   level-of-detail distances in content/common/configs/lodgroups/crowd_default_lodgrp (MeshLodGroup: LOD1..5 at
+                   0x4c, 0x38, 0x44, 0x3c, 0x5c, cull distance 0x6c, crowd LOD cross-fade 0x48)
 """
 import argparse, io, os, re, struct, sys, zipfile
 
@@ -190,12 +193,20 @@ def main():
     ap.add_argument("--pick", default="", help="regex: only the mods' assets whose own name (before --rename) matches")
     ap.add_argument("--rename", action="append", default=[], help="PATTERN=>REPLACEMENT (re.sub) from a mod's names to the game's")
     ap.add_argument("--tocs", default="Patch,Data")
+    ap.add_argument("--set", action="append", default=[], metavar="EBX@OFF=VAL[,OFF=VAL...]",
+                    help="write float32 VAL at payload offset OFF (hex or decimal) of the game's own ebx EBX; repeatable, "
+                         "applied after the mods (the ebx keeps its size)")
     a = ap.parse_args()
     if a.kit: a.out, a.mods = a.args[0], a.args[1:]
     else:
         if len(a.args) < 4: ap.error("<analysis> <items.zip> <out.zip> <mod.fifamod>... (or --kit)")
         a.analysis, a.items, a.out, a.mods = a.args[0], a.args[1], a.args[2], a.args[3:]
-    if not a.mods: ap.error("no mod")
+    if not a.mods and not a.set: ap.error("no mod and no --set")
+    sets = []
+    for x in a.set:
+        n, _, kv = x.partition("@")
+        if not kv: ap.error(f"--set {x}: EBX@OFF=VAL")
+        sets.append((n.lower(), [(int(k, 0), float(v)) for k, v in (p.split("=") for p in kv.split(","))]))
     tocsel = a.tocs.split(","); skip = re.compile(a.skip) if a.skip else None; pick = re.compile(a.pick) if a.pick else None
     renames = [(re.compile(x.split("=>")[0]), x.split("=>")[1]) for x in a.rename]
     def game_name(n):
@@ -205,6 +216,7 @@ def main():
     if pick:   # several of a mod's assets can map to one game asset (variations): keep the chosen ones before renaming
         for m in mods: m.ebx = [e for e in m.ebx if pick.search(e["name"])]; m.res = [e for e in m.res if pick.search(e["name"])]
     wanted = {("ebx", game_name(e["name"])) for m in mods for e in m.ebx} | {("res", game_name(e["name"])) for m in mods for e in m.res}
+    wanted |= {("ebx", n) for n, _ in sets}
     src = KitSource(a.kit, wanted, a.cas) if a.kit else ItemsSource(a.analysis, a.items, wanted)
     in_game, game_item, where, rtype, chunk_len = src.in_game, src.game_item, src.where, src.rtype, src.chunk_len
     absent = "pas dans le kit (type lourd non extrait)" if a.kit else "pas dans items.zip"
@@ -253,6 +265,17 @@ def main():
             same = len(pc) == len(sw)
             diff = sum(x != y for x, y in zip(pc, sw)) if same else None
             report.append((t, "ebx", n, f"ebx ok ({'même taille, %d octets changés' % diff if same else '%d -> %d octets' % (len(sw), len(pc))})"))
+
+    # values written in the game's own ebx (after the mods)
+    for n, kv in sets:
+        sw = ebx_ops.get(n) or game_item("ebx", n)
+        if sw is None: raise SystemExit(f"--set {n}: " + ("absent du jeu Switch" if ("ebx", n) not in in_game else absent))
+        x = fbebx.Ebx(sw); b = bytearray(sw)
+        for off, v in kv:
+            if not 0 <= off <= x.array_off - 4: raise SystemExit(f"--set {n}: offset {off:#x} hors des instances (0..{x.array_off - 4:#x})")
+            old, = struct.unpack_from("<f", b, x.base + off); struct.pack_into("<f", b, x.base + off, v)
+            report.append(("--set", "ebx", n, f"{off:#x}: {old:g} -> {v:g}"))
+        ebx_ops[n] = bytes(b)
 
     # where the game lists them
     want = set()

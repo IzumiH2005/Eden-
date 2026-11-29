@@ -9,6 +9,9 @@ W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 git -C "$W" init -q ooz && git -C "$W/ooz" fetch -q --depth 1 https://github.com/powzix/ooz 05038060aa68f9187ae9923b2388ca8db40e58d1 && git -C "$W/ooz" checkout -q FETCH_HEAD
 cd "$W/ooz"
 head -n 4287 kraken.cpp > kraken_lib.cpp    # the decoder, without the command-line tool after it
+# a multi-array header may announce up to 63 arrays (& 0x3f) but ooz keeps them in 32-entry stack arrays: some
+# Leviathan blocks of FC 27 overflow them ("stack smashing detected"), so give them room for 64
+sed -i 's/entropy_array_data\[32\]/entropy_array_data[64]/; s/entropy_array_size\[32\]/entropy_array_size[64]/' kraken_lib.cpp
 cp "$HERE/stdafx.h" "$HERE/ooz_api.cpp" .
 SRCS="kraken_lib.cpp lzna.cpp bitknit.cpp ooz_api.cpp"
 if [ "$ARCH" = arm64 ]; then
