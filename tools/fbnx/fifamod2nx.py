@@ -26,7 +26,7 @@ bundles, legacy files (chunkfiles: xml, .big).
 import argparse, io, os, re, struct, sys, zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import fbblocks, fbtoc, fetm, nxtex, bcresize, fbebx
+import fbblocks, fbtoc, fetm, nxtex, bcresize, fbebx, ebxarrays
 from facepack2nx import CAS, CAS_ID, tex_header, load_index
 
 TEXTURE = "6bde20ba"
@@ -155,6 +155,21 @@ class KitSource:
             if r["kind"] == "res": self.rtype[k[1]] = r["type"]
         self.tables = zipfile.ZipFile(io.BytesIO(self.kit.z.read("tables.zip")))
 
+    @staticmethod
+    def crowd_placements(kit):
+        """the stadiums' crowd placement ebx (agent positions and per-agent channels; first type 1407020d...)"""
+        found = set()
+        for r in kit.index():
+            n = (r["name"] or "").lower()
+            if r["kind"] != "ebx" or n in found or not re.search(r"/stadiums/.*crowd", n): continue
+            try: d = kit.data(r)
+            except ValueError: d = None
+            if not d or d[8:12] != b"EBX\0": continue
+            try: e = fbebx.Ebx(d)
+            except Exception: continue
+            if e.types and e.types[0][:4] == CROWD_TYPE: found.add(n)
+        return found
+
     def game_item(self, kind, name):
         """the game's asset, the Patch copy first (the one the game reads)"""
         for r in sorted(self.rows.get((kind, name.lower()), []), key=lambda r: not r["toc"].startswith("Patch")):
@@ -182,6 +197,20 @@ class KitSource:
             if n.startswith("romfs/") and n.endswith(".toc") and not n.endswith("/layout.toc"): yield n[len("romfs/"):]
 
 
+CROWD_TYPE = bytes.fromhex("1407020d")
+
+
+def crowd_edit(sw, how):
+    """a crowd placement ebx with no agent ("empty": its arrays cut to 0, smaller) or its agents 10 km under the pitch
+    ("sink": same size)"""
+    if how == "empty": return ebxarrays.empty_data_arrays(sw)
+    e, _, order = ebxarrays.info(sw)
+    pos = next(a for a in order if a["esz"] == 16)          # the Vec4 positions
+    b = bytearray(sw)
+    for i in range(pos["cnt"]): struct.pack_into("<f", b, e.base + pos["off"] + 16 * i + 4, -10000.0)
+    return bytes(b)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("args", nargs="+", help="<analysis> <items.zip> <out.zip> <mod.fifamod>... ; with --kit: <out.zip> <mod.fifamod>...")
@@ -196,12 +225,14 @@ def main():
     ap.add_argument("--set", action="append", default=[], metavar="EBX@OFF=VAL[,OFF=VAL...]",
                     help="write float32 VAL at payload offset OFF (hex or decimal) of the game's own ebx EBX; repeatable, "
                          "applied after the mods (the ebx keeps its size)")
+    ap.add_argument("--crowd", choices=("empty", "sink"),
+                    help="every stadium's crowd: empty (no agent: arrays cut to 0) or sink (agents 10 km under the pitch)")
     a = ap.parse_args()
     if a.kit: a.out, a.mods = a.args[0], a.args[1:]
     else:
         if len(a.args) < 4: ap.error("<analysis> <items.zip> <out.zip> <mod.fifamod>... (or --kit)")
         a.analysis, a.items, a.out, a.mods = a.args[0], a.args[1], a.args[2], a.args[3:]
-    if not a.mods and not a.set: ap.error("no mod and no --set")
+    if not a.mods and not a.set and not a.crowd: ap.error("no mod, no --set and no --crowd")
     sets = []
     for x in a.set:
         n, _, kv = x.partition("@")
@@ -217,6 +248,12 @@ def main():
         for m in mods: m.ebx = [e for e in m.ebx if pick.search(e["name"])]; m.res = [e for e in m.res if pick.search(e["name"])]
     wanted = {("ebx", game_name(e["name"])) for m in mods for e in m.ebx} | {("res", game_name(e["name"])) for m in mods for e in m.res}
     wanted |= {("ebx", n) for n, _ in sets}
+    crowd = set()
+    if a.crowd:
+        if not a.kit: ap.error("--crowd needs --kit")
+        import fbkit
+        crowd = KitSource.crowd_placements(fbkit.Kit(a.kit))
+        wanted |= {("ebx", n) for n in crowd}
     src = KitSource(a.kit, wanted, a.cas) if a.kit else ItemsSource(a.analysis, a.items, wanted)
     in_game, game_item, where, rtype, chunk_len = src.in_game, src.game_item, src.where, src.rtype, src.chunk_len
     absent = "pas dans le kit (type lourd non extrait)" if a.kit else "pas dans items.zip"
@@ -276,6 +313,12 @@ def main():
             old, = struct.unpack_from("<f", b, x.base + off); struct.pack_into("<f", b, x.base + off, v)
             report.append(("--set", "ebx", n, f"{off:#x}: {old:g} -> {v:g}"))
         ebx_ops[n] = bytes(b)
+
+    for n in sorted(crowd):
+        sw = ebx_ops.get(n) or game_item("ebx", n)
+        try: ebx_ops[n] = crowd_edit(sw, a.crowd)
+        except ValueError as x: report.append(("--crowd", "ebx", n, f"non modifié : {x}")); continue
+        report.append(("--crowd", "ebx", n, f"foule {a.crowd} ({len(sw)} -> {len(ebx_ops[n])} octets)"))
 
     # where the game lists them
     want = set()
