@@ -1,0 +1,7 @@
+walk   cas-0.5-x-g    cout 0.502  vs ref 36.35 dB  vs natif 38.14 dB  pire tuile(p99) 26.22 dB  changements de taux 7.9%
+cas-0.5-x-g-l cout nominal par image 0.50 0.46 0.46 0.47 0.48 0.49 0.49 0.51 0.50 0.51 0.50 0.50 0.51 0.51 0.50 0.50 0.50 0.50 0.49 0.50
+walk   cas-0.5-x-g-l  cout 0.504  vs ref 36.38 dB  vs natif 38.20 dB  pire tuile(p99) 26.23 dB  changements de taux 7.9%
+walk   cas-t-0.01-x-g cout 0.667  vs ref 38.95 dB  vs natif 47.25 dB  pire tuile(p99) 26.92 dB  changements de taux 5.7%
+walk   cas-t-0.02-x-g cout 0.558  vs ref 37.31 dB  vs natif 40.25 dB  pire tuile(p99) 26.50 dB  changements de taux 7.4%
+walk   cas-t-0.04-x-g cout 0.368  vs ref 33.46 dB  vs natif 33.62 dB  pire tuile(p99) 24.93 dB  changements de taux 6.5%
+walk   u-11           cout 1.000  vs ref 39.48 dB  vs natif inf dB  pire tuile(p99) 27.24 dB  changements de taux 0.0%

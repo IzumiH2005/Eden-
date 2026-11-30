@@ -1,0 +1,5 @@
+walk   cas-0.5-x      cout 0.502  vs ref 36.35 dB  vs natif 38.14 dB  pire tuile(p99) 26.22 dB  changements de taux 7.9%
+walk   cas-0.5-x-g    cout 0.502  vs ref 36.35 dB  vs natif 38.14 dB  pire tuile(p99) 26.22 dB  changements de taux 7.9%
+walk   cas-0.5-x-h    cout 0.502  vs ref 36.19 dB  vs natif 37.84 dB  pire tuile(p99) 26.16 dB  changements de taux 7.6%
+walk   cas-0.5-x-g-h  cout 0.502  vs ref 36.19 dB  vs natif 37.84 dB  pire tuile(p99) 26.16 dB  changements de taux 7.6%
+walk   orc-0.5-x      cout 0.502  vs ref 37.31 dB  vs natif 40.28 dB  pire tuile(p99) 27.23 dB  changements de taux 11.2%

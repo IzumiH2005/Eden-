@@ -1,0 +1,1072 @@
+From 47badf0af319dd02462f66094336b0ec873d9727 Mon Sep 17 00:00:00 2001
+From: nova <nova@localhost>
+Date: Mon, 30 Nov 2026 11:49:53 +0000
+Subject: [PATCH] radv/xclipse: content-adaptive shading rate
+ (radv_xclipse_vrs=content)
+
+After each colour+depth pass a compute shader measures, per 8x8 tile of
+the finished colour target, the error a 2x1, 1x2 or 2x2 rate would add
+(first/second differences of the image, step taken from the rate the tile
+was shaded at) and keeps the cheapest rate whose error stays under a
+Weber-like limit (tau * (tile luma + 0.05))^2. The map is copied into the
+depth HTILE VRS bits at the start of the next pass on the same targets
+and combined with MAX; GUI, discard and unsafe draws keep 1x1.
+
+Also keys the copy-VRS-HTILE meta pipeline on the HTILE equation the
+shader bakes in.
+---
+ src/amd/vulkan/meson.build                    |   1 +
+ src/amd/vulkan/meta/radv_meta.h               |   8 +
+ .../vulkan/meta/radv_meta_copy_vrs_htile.c    |  10 +-
+ src/amd/vulkan/meta/radv_meta_xclipse_cvrs.c  | 649 ++++++++++++++++++
+ src/amd/vulkan/radv_cmd_buffer.c              |  44 +-
+ src/amd/vulkan/radv_cmd_buffer.h              |   5 +
+ src/amd/vulkan/radv_xclipse_vrs.c             |  73 +-
+ src/amd/vulkan/radv_xclipse_vrs.h             |  54 ++
+ 8 files changed, 834 insertions(+), 10 deletions(-)
+ create mode 100644 src/amd/vulkan/meta/radv_meta_xclipse_cvrs.c
+
+diff --git a/src/amd/vulkan/meson.build b/src/amd/vulkan/meson.build
+index eedba6b..620df0f 100644
+--- a/src/amd/vulkan/meson.build
++++ b/src/amd/vulkan/meson.build
+@@ -85,6 +85,7 @@ libradv_files = files(
+   'meta/radv_meta_copy_indirect_cs.c',
+   'meta/radv_meta_copy_indirect_fs.c',
+   'meta/radv_meta_copy_vrs_htile.c',
++  'meta/radv_meta_xclipse_cvrs.c',
+   'meta/radv_meta_dcc_retile.c',
+   'meta/radv_meta_decompress.c',
+   'meta/radv_meta_etc_decode.c',
+diff --git a/src/amd/vulkan/meta/radv_meta.h b/src/amd/vulkan/meta/radv_meta.h
+index 69b8cfb..094d2aa 100644
+--- a/src/amd/vulkan/meta/radv_meta.h
++++ b/src/amd/vulkan/meta/radv_meta.h
+@@ -129,6 +129,7 @@ enum radv_meta_object_key_type {
+    RADV_META_OBJECT_KEY_QUERY_PRIMS_GEN,
+    RADV_META_OBJECT_KEY_QUERY_MESH_PRIMS_GEN,
+    RADV_META_OBJECT_KEY_XCLIPSE_MESH_TASKS_CS,
++   RADV_META_OBJECT_KEY_XCLIPSE_CVRS_ANALYZE,
+    RADV_META_OBJECT_KEY_BVH_COPY,
+    RADV_META_OBJECT_KEY_BVH_COPY_BLAS_ADDRS,
+    RADV_META_OBJECT_KEY_BVH_ENCODE,
+@@ -362,6 +363,13 @@ void radv_copy_vrs_htile(struct radv_cmd_buffer *cmd_buffer, struct radv_image_v
+                          struct radv_image *dst_image, uint32_t base_array_layer, uint64_t htile_va,
+                          bool read_htile_value);
+ 
++/* Content-adaptive shading rate (radv_meta_xclipse_cvrs.c). */
++struct radv_attachment;
++uint32_t radv_xclipse_cvrs_begin(struct radv_cmd_buffer *cmd_buffer, const VkRenderingInfo *info,
++                                 const struct radv_attachment *color0, const struct radv_attachment *ds, bool *applied);
++void radv_xclipse_cvrs_analyze(struct radv_cmd_buffer *cmd_buffer, uint32_t slot, struct radv_image_view *color_iview,
++                               VkImageLayout color_layout, VkExtent2D extent, bool applied);
++
+ bool radv_can_use_fmask_copy(struct radv_cmd_buffer *cmd_buffer, const struct radv_image *src_image,
+                              const struct radv_image *dst_image, const VkOffset3D *src_offset,
+                              const VkOffset3D *dst_offset, const VkExtent3D *extent);
+diff --git a/src/amd/vulkan/meta/radv_meta_copy_vrs_htile.c b/src/amd/vulkan/meta/radv_meta_copy_vrs_htile.c
+index d5a4314..5aba4bd 100644
+--- a/src/amd/vulkan/meta/radv_meta_copy_vrs_htile.c
++++ b/src/amd/vulkan/meta/radv_meta_copy_vrs_htile.c
+@@ -15,7 +15,15 @@ get_pipeline(struct radv_device *device, struct radv_image *image, VkPipeline *p
+              VkPipelineLayout *layout_out)
+ {
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+-   enum radv_meta_object_key_type key = RADV_META_OBJECT_KEY_COPY_VRS_HTILE;
++   /* The shader bakes the HTILE addressing equation of the destination: it must be part of the key,
++    * otherwise a depth buffer with another layout would reuse a pipeline that writes wrong addresses. */
++   struct {
++      enum radv_meta_object_key_type type;
++      struct gfx9_meta_equation eq;
++   } key;
++   memset(&key, 0, sizeof(key));
++   key.type = RADV_META_OBJECT_KEY_COPY_VRS_HTILE;
++   key.eq = image->planes[0].surface.u.gfx9.zs.htile_equation;
+    VkResult result;
+ 
+    const VkDescriptorSetLayoutBinding bindings[] = {
+diff --git a/src/amd/vulkan/meta/radv_meta_xclipse_cvrs.c b/src/amd/vulkan/meta/radv_meta_xclipse_cvrs.c
+new file mode 100644
+index 0000000..2c9a993
+--- /dev/null
++++ b/src/amd/vulkan/meta/radv_meta_xclipse_cvrs.c
+@@ -0,0 +1,649 @@
++/*
++ * Copyright © 2026 Nova contributors
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Content-adaptive shading rate ("VRS contenu"), see radv_xclipse_vrs.h for the design.
++ *
++ * Estimator (validated offline on rendered sequences before being written here):
++ *
++ *   For each 8x8 tile, with O the colour in display encoding (sRGB-like, 0..1):
++ *     ex = sum over the tile of mean_rgb((O[x+s] - O[x]) / s)^2 / n / 4
++ *     ey = the same along y
++ *   where s = 2 along an axis the tile was already shaded coarse on (adjacent pixels of a coarse
++ *   tile are copies of each other, a step of 1 would see no variation), s = 1 otherwise.
++ *
++ *     E(2x1) = ex + 0.5 ey      E(1x2) = ey + 0.5 ex      E(2x2) = 1.1 (ex + ey)
++ *     lim    = (tau * (mean luminance + 0.05))^2
++ *
++ *   The cheapest rate whose error is below lim wins (2x2, then 2x1, then 1x2), else 1x1. The
++ *   tolerance follows luminance, as the eye does (Weber): a gradient in a dark area is allowed
++ *   to be smaller than in a bright one. NaN or Inf pixels make every comparison false: 1x1.
++ */
++
++#include "nir/radv_meta_nir.h"
++#include "ac_surface.h"
++#include "nir_builder.h"
++#include "radv_meta.h"
++#include "radv_xclipse_vrs.h"
++#include "util/u_atomic.h"
++#include "vk_shader_module.h"
++
++enum cvrs_encoding {
++   CVRS_ENC_UNORM = 0, /* stored value is already display-referred */
++   CVRS_ENC_SRGB = 1,  /* sampling returns linear, approximate the sRGB curve with sqrt */
++   CVRS_ENC_FLOAT = 2, /* HDR linear: Reinhard to 0..1 then sqrt */
++};
++
++static int
++cvrs_format_encoding(VkFormat format)
++{
++   switch (format) {
++   case VK_FORMAT_R8G8B8A8_UNORM:
++   case VK_FORMAT_B8G8R8A8_UNORM:
++   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
++   case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
++   case VK_FORMAT_R16G16B16A16_UNORM:
++      return CVRS_ENC_UNORM;
++   case VK_FORMAT_R8G8B8A8_SRGB:
++   case VK_FORMAT_B8G8R8A8_SRGB:
++      return CVRS_ENC_SRGB;
++   case VK_FORMAT_R16G16B16A16_SFLOAT:
++   case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
++      return CVRS_ENC_FLOAT;
++   default:
++      return -1;
++   }
++}
++
++/* ---------------------------------------------------------------------------------------------
++ * Analysis shader: one invocation per 8x8 tile.
++ * Push constants: width, height, tau (float bits), flags (bit 0: the tile map was applied to
++ * the frame being analysed, so its rates are the ones the pixels were shaded at).
++ * ------------------------------------------------------------------------------------------- */
++
++static nir_def *
++cvrs_decode(nir_builder *b, nir_def *rgb, enum cvrs_encoding enc)
++{
++   switch (enc) {
++   case CVRS_ENC_SRGB:
++      return nir_fsqrt(b, nir_fmax(b, rgb, nir_imm_float(b, 0.0f)));
++   case CVRS_ENC_FLOAT: {
++      nir_def *m = nir_fmax(b, rgb, nir_imm_float(b, 0.0f));
++      return nir_fsqrt(b, nir_fdiv(b, m, nir_fadd_imm(b, m, 1.0f)));
++   }
++   default:
++      return rgb;
++   }
++}
++
++/* mean over r, g, b of d^2 */
++static nir_def *
++cvrs_sq(nir_builder *b, nir_def *d)
++{
++   return nir_fmul_imm(b, nir_fdot3(b, d, d), 1.0f / 3.0f);
++}
++
++static nir_shader *
++build_analyze_shader(enum cvrs_encoding enc)
++{
++   nir_builder b = radv_meta_nir_init_shader(MESA_SHADER_COMPUTE, "xclipse_cvrs_analyze_%u", enc);
++   b.shader->info.workgroup_size[0] = 8;
++   b.shader->info.workgroup_size[1] = 8;
++
++   const struct glsl_type *src_type = glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT);
++   nir_variable *src = nir_variable_create(b.shader, nir_var_uniform, src_type, "cvrs_src");
++   src->data.descriptor_set = 0;
++   src->data.binding = 0;
++
++   const struct glsl_type *map_type = glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_UINT);
++   nir_variable *map = nir_variable_create(b.shader, nir_var_image, map_type, "cvrs_map");
++   map->data.descriptor_set = 0;
++   map->data.binding = 1;
++
++   nir_def *tile = radv_meta_nir_get_global_ids(&b, 2);
++   nir_def *pc = nir_load_push_constant(&b, 4, 32, nir_imm_int(&b, 0), .range = 16);
++   nir_def *w = nir_channel(&b, pc, 0);
++   nir_def *h = nir_channel(&b, pc, 1);
++   nir_def *tau = nir_channel(&b, pc, 2);
++   nir_def *flags = nir_channel(&b, pc, 3);
++
++   nir_def *x0 = nir_imul_imm(&b, nir_channel(&b, tile, 0), 8);
++   nir_def *y0 = nir_imul_imm(&b, nir_channel(&b, tile, 1), 8);
++   nir_def *wm1 = nir_iadd_imm(&b, w, -1);
++   nir_def *hm1 = nir_iadd_imm(&b, h, -1);
++
++   /* Pixel x0 + i is inside the image: mx[i] = 1.0, else 0.0; cx[i] is the clamped coordinate. */
++   nir_def *mx[10], *cx[10], *my[10], *cy[10];
++   for (unsigned i = 0; i < 10; i++) {
++      nir_def *x = nir_iadd_imm(&b, x0, i);
++      nir_def *y = nir_iadd_imm(&b, y0, i);
++      mx[i] = nir_b2f32(&b, nir_ult(&b, x, w));
++      my[i] = nir_b2f32(&b, nir_ult(&b, y, h));
++      cx[i] = nir_umin(&b, x, wm1);
++      cy[i] = nir_umin(&b, y, hm1);
++   }
++
++   nir_def *zero_f = nir_imm_float(&b, 0.0f);
++   nir_def *s1x = zero_f, *s2x = zero_f;
++   nir_def *s1y = zero_f, *s2y = zero_f;
++   nir_def *lsum = zero_f;
++   nir_def *lum_w = nir_imm_vec3(&b, 0.2126f, 0.7152f, 0.0722f);
++
++   /* Rows are consumed as they are fetched so that at most three rows are live at once. */
++   nir_def *rm1[10] = {0}, *rm2[10] = {0};
++   for (unsigned r = 0; r < 10; r++) {
++      const unsigned ncols = r < 8 ? 10 : 8;
++      nir_def *cur[10] = {0};
++
++      for (unsigned c = 0; c < ncols; c++) {
++         nir_def *t = nir_txf(&b, nir_vec2(&b, cx[c], cy[r]), .texture_deref = nir_build_deref_var(&b, src));
++         cur[c] = cvrs_decode(&b, nir_channels(&b, t, 0x7), enc);
++      }
++
++      if (r < 8) {
++         nir_def *a1 = zero_f, *a2 = zero_f, *al = zero_f;
++         for (unsigned c = 0; c < 8; c++) {
++            a1 = nir_ffma(&b, cvrs_sq(&b, nir_fsub(&b, cur[c + 1], cur[c])), mx[c + 1], a1);
++            a2 = nir_ffma(&b, cvrs_sq(&b, nir_fmul_imm(&b, nir_fsub(&b, cur[c + 2], cur[c]), 0.5f)), mx[c + 2], a2);
++            al = nir_ffma(&b, nir_fdot3(&b, cur[c], lum_w), mx[c], al);
++         }
++         s1x = nir_ffma(&b, a1, my[r], s1x);
++         s2x = nir_ffma(&b, a2, my[r], s2x);
++         lsum = nir_ffma(&b, al, my[r], lsum);
++      }
++
++      if (r >= 1 && r <= 8) {
++         nir_def *a = zero_f;
++         for (unsigned c = 0; c < 8; c++)
++            a = nir_ffma(&b, cvrs_sq(&b, nir_fsub(&b, cur[c], rm1[c])), mx[c], a);
++         s1y = nir_ffma(&b, a, my[r], s1y);
++      }
++
++      if (r >= 2) {
++         nir_def *a = zero_f;
++         for (unsigned c = 0; c < 8; c++)
++            a = nir_ffma(&b, cvrs_sq(&b, nir_fmul_imm(&b, nir_fsub(&b, cur[c], rm2[c]), 0.5f)), mx[c], a);
++         s2y = nir_ffma(&b, a, my[r], s2y);
++      }
++
++      for (unsigned c = 0; c < 10; c++) {
++         rm2[c] = rm1[c];
++         rm1[c] = cur[c];
++      }
++   }
++
++   /* Number of pixels of the tile inside the image (>= 1 for every dispatched tile). */
++   nir_def *nxs = zero_f, *nys = zero_f;
++   for (unsigned i = 0; i < 8; i++) {
++      nxs = nir_fadd(&b, nxs, mx[i]);
++      nys = nir_fadd(&b, nys, my[i]);
++   }
++   nir_def *inv_n4 = nir_frcp(&b, nir_fmul_imm(&b, nir_fmul(&b, nxs, nys), 4.0f));
++
++   /* Rate the frame was shaded at (Vulkan encoding: log2(w) << 2 | log2(h)). */
++   nir_def *map_deref = &nir_build_deref_var(&b, map)->def;
++   nir_def *coord4 = nir_vec4(&b, nir_channel(&b, tile, 0), nir_channel(&b, tile, 1), nir_imm_int(&b, 0),
++                              nir_imm_int(&b, 0));
++   nir_def *prev = nir_imm_int(&b, 0);
++   nir_push_if(&b, nir_test_mask(&b, flags, 1));
++   nir_def *loaded = nir_channel(&b, nir_image_deref_load(&b, 4, 32, map_deref, coord4, nir_undef(&b, 1, 32),
++                                                          nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_2D),
++                                 0);
++   nir_pop_if(&b, NULL);
++   prev = nir_if_phi(&b, loaded, prev);
++
++   nir_def *ex = nir_fmul(&b, nir_bcsel(&b, nir_test_mask(&b, prev, 4), s2x, s1x), inv_n4);
++   nir_def *ey = nir_fmul(&b, nir_bcsel(&b, nir_test_mask(&b, prev, 1), s2y, s1y), inv_n4);
++
++   nir_def *lmean = nir_fmul(&b, lsum, nir_frcp(&b, nir_fmul(&b, nxs, nys)));
++   nir_def *lim = nir_fmul(&b, tau, nir_fadd_imm(&b, lmean, 0.05f));
++   lim = nir_fmul(&b, lim, lim);
++
++   nir_def *e21 = nir_ffma(&b, ey, nir_imm_float(&b, 0.5f), ex);
++   nir_def *e12 = nir_ffma(&b, ex, nir_imm_float(&b, 0.5f), ey);
++   nir_def *e22 = nir_fmul_imm(&b, nir_fadd(&b, ex, ey), 1.1f);
++
++   nir_def *rate = nir_imm_int(&b, 0);
++   rate = nir_bcsel(&b, nir_fge(&b, lim, e12), nir_imm_int(&b, 1), rate);
++   rate = nir_bcsel(&b, nir_fge(&b, lim, e21), nir_imm_int(&b, 4), rate);
++   rate = nir_bcsel(&b, nir_fge(&b, lim, e22), nir_imm_int(&b, 5), rate);
++
++   nir_image_deref_store(&b, map_deref, coord4, nir_undef(&b, 1, 32), nir_vec4(&b, rate, rate, rate, rate),
++                         nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_2D);
++
++   return b.shader;
++}
++
++static VkResult
++get_analyze_pipeline(struct radv_device *device, enum cvrs_encoding enc, VkPipeline *pipeline_out,
++                     VkPipelineLayout *layout_out)
++{
++   struct {
++      enum radv_meta_object_key_type type;
++      uint32_t enc;
++   } key;
++   VkResult result;
++
++   memset(&key, 0, sizeof(key));
++   key.type = RADV_META_OBJECT_KEY_XCLIPSE_CVRS_ANALYZE;
++   key.enc = enc;
++
++   const VkDescriptorSetLayoutBinding bindings[] = {
++      {
++         .binding = 0,
++         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
++         .descriptorCount = 1,
++         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++      },
++      {
++         .binding = 1,
++         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
++         .descriptorCount = 1,
++         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++      },
++   };
++
++   const VkDescriptorSetLayoutCreateInfo desc_info = {
++      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
++      .bindingCount = 2,
++      .pBindings = bindings,
++   };
++
++   const VkPushConstantRange pc_range = {
++      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++      .size = 16,
++   };
++
++   result = vk_meta_get_pipeline_layout(&device->vk, &device->meta_state.device, &desc_info, &pc_range, &key,
++                                        sizeof(key), layout_out);
++   if (result != VK_SUCCESS)
++      return result;
++
++   VkPipeline pipeline_from_cache = vk_meta_lookup_pipeline(&device->meta_state.device, &key, sizeof(key));
++   if (pipeline_from_cache != VK_NULL_HANDLE) {
++      *pipeline_out = pipeline_from_cache;
++      return VK_SUCCESS;
++   }
++
++   nir_shader *cs = build_analyze_shader(enc);
++
++   const VkPipelineShaderStageCreateInfo stage_info = {
++      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++      .stage = VK_SHADER_STAGE_COMPUTE_BIT,
++      .module = vk_shader_module_handle_from_nir(cs),
++      .pName = "main",
++   };
++
++   const VkComputePipelineCreateInfo pipeline_info = {
++      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
++      .stage = stage_info,
++      .layout = *layout_out,
++   };
++
++   result = vk_meta_create_compute_pipeline(&device->vk, &device->meta_state.device, &pipeline_info, &key, sizeof(key),
++                                            pipeline_out);
++
++   ralloc_free(cs);
++   return result;
++}
++
++/* ---------------------------------------------------------------------------------------------
++ * Tile-map slots.
++ * ------------------------------------------------------------------------------------------- */
++
++#define CVRS_MAP_DIM (RADV_XCLIPSE_CVRS_MAX_DIM / 8)
++
++static void
++slot_free_resources(struct radv_device *device, struct radv_xclipse_cvrs_slot *s)
++{
++   VkDevice _device = radv_device_to_handle(device);
++
++   if (s->view) {
++      radv_image_view_finish(s->view);
++      vk_free(&device->meta_state.alloc, s->view);
++   }
++   if (s->mem)
++      radv_FreeMemory(_device, radv_device_memory_to_handle(s->mem), &device->meta_state.alloc);
++   if (s->image)
++      radv_DestroyImage(_device, radv_image_to_handle(s->image), &device->meta_state.alloc);
++
++   s->view = NULL;
++   s->mem = NULL;
++   s->image = NULL;
++   s->valid = false;
++}
++
++static VkResult
++slot_alloc_resources(struct radv_device *device, struct radv_xclipse_cvrs_slot *s)
++{
++   VkDevice _device = radv_device_to_handle(device);
++   VkResult result;
++   VkImage image;
++   VkDeviceMemory mem;
++
++   const VkImageCreateInfo image_info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++      .imageType = VK_IMAGE_TYPE_2D,
++      .format = VK_FORMAT_R8_UINT,
++      .extent = {CVRS_MAP_DIM, CVRS_MAP_DIM, 1},
++      .mipLevels = 1,
++      .arrayLayers = 1,
++      .samples = VK_SAMPLE_COUNT_1_BIT,
++      .tiling = VK_IMAGE_TILING_OPTIMAL,
++      .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
++      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++   };
++
++   result = radv_image_create(_device, &(struct radv_image_create_info){.vk_info = &image_info, .no_metadata_planes = true},
++                              &device->meta_state.alloc, &image, true);
++   if (result != VK_SUCCESS)
++      return result;
++   s->image = radv_image_from_handle(image);
++
++   VkMemoryRequirements2 reqs = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
++   radv_GetImageMemoryRequirements2(_device,
++                                    &(VkImageMemoryRequirementsInfo2){
++                                       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
++                                       .image = image,
++                                    },
++                                    &reqs);
++   if (!reqs.memoryRequirements.memoryTypeBits) {
++      slot_free_resources(device, s);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++
++   const VkMemoryAllocateInfo alloc_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .allocationSize = reqs.memoryRequirements.size,
++      .memoryTypeIndex = ffs(reqs.memoryRequirements.memoryTypeBits) - 1,
++   };
++   result = radv_alloc_memory(device, &alloc_info, &device->meta_state.alloc, &mem, true);
++   if (result != VK_SUCCESS) {
++      slot_free_resources(device, s);
++      return result;
++   }
++   s->mem = radv_device_memory_from_handle(mem);
++
++   result = radv_BindImageMemory2(_device, 1,
++                                  &(VkBindImageMemoryInfo){
++                                     .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
++                                     .image = image,
++                                     .memory = mem,
++                                  });
++   if (result != VK_SUCCESS) {
++      slot_free_resources(device, s);
++      return result;
++   }
++
++   s->view = vk_zalloc(&device->meta_state.alloc, sizeof(*s->view), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (!s->view) {
++      slot_free_resources(device, s);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++
++   const VkImageViewUsageCreateInfo usage_info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
++      .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
++   };
++   radv_image_view_init(s->view, device,
++                        &(VkImageViewCreateInfo){
++                           .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++                           .pNext = &usage_info,
++                           .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
++                           .image = image,
++                           .viewType = VK_IMAGE_VIEW_TYPE_2D,
++                           .format = VK_FORMAT_R8_UINT,
++                           .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++                                                .baseMipLevel = 0,
++                                                .levelCount = 1,
++                                                .baseArrayLayer = 0,
++                                                .layerCount = 1},
++                        },
++                        &(struct radv_image_view_extra_create_info){.disable_compression = true});
++   return VK_SUCCESS;
++}
++
++void
++radv_xclipse_cvrs_finish(struct radv_device *device)
++{
++   struct radv_xclipse_vrs *g = &device->xclipse_vrs;
++
++   for (unsigned i = 0; i < RADV_XCLIPSE_CVRS_SLOTS; i++)
++      slot_free_resources(device, &g->slots[i]);
++}
++
++/* Find the slot of a pass, or take one over (free first, then least recently used).
++ * Called with g->mtx held. Returns the index, or -1. */
++static int
++slot_lookup(struct radv_device *device, const void *ds_image, uint32_t ds_sub, const void *color_image,
++            uint64_t color_addr, uint32_t color_sub)
++{
++   struct radv_xclipse_vrs *g = &device->xclipse_vrs;
++   int victim = -1;
++
++   g->lru_clock++;
++
++   for (int i = 0; i < RADV_XCLIPSE_CVRS_SLOTS; i++) {
++      struct radv_xclipse_cvrs_slot *s = &g->slots[i];
++
++      if (s->image && s->ds_image == ds_image && s->ds_sub == ds_sub && s->color_image == color_image &&
++          s->color_addr == color_addr && s->color_sub == color_sub) {
++         s->lru = g->lru_clock;
++         return i;
++      }
++
++      if (!s->ds_image) {
++         if (victim < 0 || g->slots[victim].ds_image)
++            victim = i;
++      } else if (victim < 0 || (g->slots[victim].ds_image && s->lru < g->slots[victim].lru)) {
++         victim = i;
++      }
++   }
++
++   struct radv_xclipse_cvrs_slot *s = &g->slots[victim];
++   if (!s->image && slot_alloc_resources(device, s) != VK_SUCCESS)
++      return -1;
++
++   s->ds_image = ds_image;
++   s->ds_sub = ds_sub;
++   s->color_image = color_image;
++   s->color_addr = color_addr;
++   s->color_sub = color_sub;
++   s->lru = g->lru_clock;
++   s->valid = false;
++   return victim;
++}
++
++/* ---------------------------------------------------------------------------------------------
++ * Hooks called from begin/end rendering.
++ * ------------------------------------------------------------------------------------------- */
++
++uint32_t
++radv_xclipse_cvrs_begin(struct radv_cmd_buffer *cmd_buffer, const VkRenderingInfo *info,
++                        const struct radv_attachment *color0, const struct radv_attachment *ds, bool *applied)
++{
++   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
++   const struct radv_physical_device *pdev = radv_device_physical(device);
++   struct radv_xclipse_vrs *g = &device->xclipse_vrs;
++
++   *applied = false;
++
++   if (pdev->info.gfx_level != GFX10_3 || !radv_xclipse_vrs_is_content(g) || !p_atomic_read(&g->tau_pm))
++      return 0;
++
++   if (info->layerCount != 1 || info->viewMask || info->renderArea.offset.x || info->renderArea.offset.y)
++      return 0;
++
++   const VkExtent2D extent = info->renderArea.extent;
++   if (extent.width < RADV_XCLIPSE_CVRS_MIN_DIM || extent.height < RADV_XCLIPSE_CVRS_MIN_DIM ||
++       extent.width > RADV_XCLIPSE_CVRS_MAX_DIM || extent.height > RADV_XCLIPSE_CVRS_MAX_DIM)
++      return 0;
++
++   /* The depth buffer carries the rates in its HTILE. */
++   const struct radv_image_view *ds_iview = ds->iview;
++   if (!ds_iview)
++      return 0;
++   struct radv_image *ds_image = ds_iview->image;
++   const uint32_t ds_level = ds_iview->vk.base_mip_level;
++   if (ds_image->vk.samples != 1 || !radv_htile_enabled(ds_image, ds_level) ||
++       !radv_image_has_vrs_htile(device, ds_image) || extent.width > ds_iview->vk.extent.width ||
++       extent.height > ds_iview->vk.extent.height)
++      return 0;
++
++   /* The first colour target is what gets analysed. */
++   const struct radv_image_view *c_iview = color0 ? color0->iview : NULL;
++   if (!c_iview)
++      return 0;
++   const struct radv_image *c_image = c_iview->image;
++   if (c_image->vk.samples != 1 || c_image->vk.image_type != VK_IMAGE_TYPE_2D ||
++       !(c_image->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) || cvrs_format_encoding(c_iview->vk.format) < 0 ||
++       extent.width > c_iview->vk.extent.width || extent.height > c_iview->vk.extent.height)
++      return 0;
++
++   const uint32_t ds_sub = ds_level | (ds_iview->vk.base_array_layer << 8);
++   const uint32_t c_sub = c_iview->vk.base_mip_level | (c_iview->vk.base_array_layer << 8);
++
++   mtx_lock(&g->mtx);
++   const int idx = slot_lookup(device, ds_image, ds_sub, c_image, c_image->bindings[0].addr, c_sub);
++   bool use_map = false;
++   struct radv_image_view *map_view = NULL;
++   if (idx >= 0) {
++      struct radv_xclipse_cvrs_slot *s = &g->slots[idx];
++      use_map = s->valid && s->gen == g->gen && s->w == extent.width && s->h == extent.height;
++      map_view = s->view;
++   }
++   mtx_unlock(&g->mtx);
++
++   if (idx < 0)
++      return 0;
++
++   if (use_map) {
++      const uint64_t htile_va = ds_image->bindings[0].addr + ds_image->planes[0].surface.meta_offset +
++                                ds_image->planes[0].surface.u.gfx9.meta_levels[ds_level].offset;
++
++      radv_copy_vrs_htile(cmd_buffer, map_view, &(VkRect2D){{0, 0}, extent}, ds_image, ds_iview->vk.base_array_layer,
++                          htile_va, true);
++      *applied = true;
++   }
++
++   return idx + 1;
++}
++
++void
++radv_xclipse_cvrs_analyze(struct radv_cmd_buffer *cmd_buffer, uint32_t slot, struct radv_image_view *color_iview,
++                          VkImageLayout color_layout, VkExtent2D extent, bool applied)
++{
++   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
++   struct radv_xclipse_vrs *g = &device->xclipse_vrs;
++   const uint32_t tau_pm = p_atomic_read(&g->tau_pm);
++   VkPipelineLayout layout;
++   VkPipeline pipeline;
++
++   if (!slot || slot > RADV_XCLIPSE_CVRS_SLOTS || !tau_pm)
++      return;
++
++   const int enc = cvrs_format_encoding(color_iview->vk.format);
++   if (enc < 0)
++      return;
++
++   struct radv_xclipse_cvrs_slot *s = &g->slots[slot - 1];
++   struct radv_image *c_image = color_iview->image;
++
++   /* The slot may have been taken over by another pass since begin. */
++   mtx_lock(&g->mtx);
++   const bool same = s->view && s->color_image == c_image && s->color_addr == c_image->bindings[0].addr;
++   struct radv_image_view *map_view = s->view;
++   const uint32_t gen = g->gen;
++   mtx_unlock(&g->mtx);
++   if (!same)
++      return;
++
++   if (get_analyze_pipeline(device, enc, &pipeline, &layout) != VK_SUCCESS)
++      return; /* the map stays invalid: the pass simply keeps full rate */
++
++   const VkImageSubresourceRange range = {
++      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++      .baseMipLevel = color_iview->vk.base_mip_level,
++      .levelCount = 1,
++      .baseArrayLayer = color_iview->vk.base_array_layer,
++      .layerCount = 1,
++   };
++
++   /* Colour writes of the pass must land before the compute shader samples the target. */
++   cmd_buffer->state.flush_bits |=
++      AC_BARRIER_SYNC_PS |
++      radv_src_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
++                            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, 0, c_image, &range) |
++      radv_dst_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, 0,
++                            c_image, &range);
++
++   radv_meta_begin(cmd_buffer);
++
++   struct radv_image_view src_view;
++   const VkImageViewUsageCreateInfo usage_info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
++      .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
++   };
++   radv_image_view_init(&src_view, device,
++                        &(VkImageViewCreateInfo){
++                           .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++                           .pNext = &usage_info,
++                           .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
++                           .image = radv_image_to_handle(c_image),
++                           .viewType = VK_IMAGE_VIEW_TYPE_2D,
++                           .format = color_iview->vk.format,
++                           .subresourceRange = range,
++                        },
++                        &(struct radv_image_view_extra_create_info){.disable_compression = false});
++
++   radv_meta_bind_compute_pipeline(cmd_buffer, pipeline);
++
++   radv_meta_bind_descriptors(
++      cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 2,
++      (VkDescriptorGetInfoEXT[]){{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
++                                  .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
++                                  .data.pSampledImage =
++                                     (VkDescriptorImageInfo[]){
++                                        {
++                                           .sampler = VK_NULL_HANDLE,
++                                           .imageView = radv_image_view_to_handle(&src_view),
++                                           .imageLayout = color_layout,
++                                        },
++                                     }},
++                                 {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
++                                  .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
++                                  .data.pStorageImage = (VkDescriptorImageInfo[]){
++                                     {
++                                        .sampler = VK_NULL_HANDLE,
++                                        .imageView = radv_image_view_to_handle(map_view),
++                                        .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
++                                     },
++                                  }}});
++
++   const uint32_t constants[4] = {extent.width, extent.height, fui(tau_pm * 0.001f), applied ? 1u : 0u};
++   radv_meta_push_constants(cmd_buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), constants);
++
++   radv_unaligned_dispatch(cmd_buffer, DIV_ROUND_UP(extent.width, 8), DIV_ROUND_UP(extent.height, 8), 1);
++
++   /* The map is read by the HTILE copy at the next begin of this pass. */
++   cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CS | AC_BARRIER_INV_VMEM |
++                                   radv_src_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++                                                         VK_ACCESS_2_SHADER_WRITE_BIT, 0, NULL, NULL);
++
++   radv_meta_end(cmd_buffer);
++
++   radv_image_view_finish(&src_view);
++
++   mtx_lock(&g->mtx);
++   if (s->color_image == c_image && s->color_addr == c_image->bindings[0].addr) {
++      s->w = extent.width;
++      s->h = extent.height;
++      s->gen = gen;
++      s->valid = true;
++   }
++   mtx_unlock(&g->mtx);
++}
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index 95ca82e..6f39995 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -4919,9 +4919,16 @@ radv_emit_fsr_state(struct radv_cmd_buffer *cmd_buffer)
+        * Note that sample shading is treated as a fine (smaller than 1x1) VRS rate in HW, which
+        * doesn't exist in Vulkan.
+        */
++      /* Xclipse content VRS: the HTILE carries the per-tile rates measured on the previous frame
++       * of this pass, take the coarser of them and the per-vertex rate. Draws that cannot be shaded
++       * coarse (GUI with W = 1, discard, FragCoord, sample shading...) never reach this branch.
++       */
++      const uint32_t htile_mode = render->xclipse_cvrs ? V_028848_SC_VRS_COMB_MODE_MAX : V_028848_SC_VRS_COMB_MODE_PASSTHRU;
++
+       radeon_begin(cs);
+       radeon_opt_set_context_reg(R_028848_PA_CL_VRS_CNTL, AC_TRACKED_PA_CL_VRS_CNTL,
+                                  S_028848_VERTEX_RATE_COMBINER_MODE(V_028848_SC_VRS_COMB_MODE_OVERRIDE) |
++                                    S_028848_HTILE_RATE_COMBINER_MODE(htile_mode) |
+                                     S_028848_SAMPLE_ITER_COMBINER_MODE(V_028848_SC_VRS_COMB_MODE_OVERRIDE));
+       radeon_end();
+       return;
+@@ -4961,6 +4968,10 @@ radv_emit_fsr_state(struct radv_cmd_buffer *cmd_buffer)
+       default:
+          break;
+       }
++
++      /* With Xclipse content VRS the HTILE rates are not 1x1: ignore them (same result as above). */
++      if (render->xclipse_cvrs)
++         htile_comb_mode = V_028848_SC_VRS_COMB_MODE_PASSTHRU;
+    } else if (render->ds_att.iview && radv_image_has_vrs_htile(device, render->ds_att.iview->image) &&
+               !radv_htile_enabled(render->ds_att.iview->image, render->ds_att.iview->vk.base_mip_level)) {
+       /* Otherwise, adjust the combiners to force VRS rate to 1x1 when the depth/stencil view is
+@@ -5480,7 +5491,7 @@ radv_gfx6_emit_fb_ds_state(struct radv_cmd_buffer *cmd_buffer, const struct radv
+       db_render_control |= S_028000_STENCIL_COMPRESS_DISABLE(1);
+ 
+    if (pdev->info.gfx_level == GFX10_3) {
+-      if (!cmd_buffer->state.render.vrs_att.iview) {
++      if (!cmd_buffer->state.render.vrs_att.iview && !cmd_buffer->state.render.xclipse_cvrs) {
+          db_htile_surface &= C_028ABC_VRS_HTILE_ENCODING;
+       } else {
+          /* On GFX10.3, when a subpass uses VRS attachment but HTILE can't be enabled, we fallback to
+@@ -11729,6 +11740,15 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
+       }
+    }
+ 
++   /* Xclipse content VRS: copy the tile rates measured at the end of the previous frame of this
++    * pass into the depth HTILE. Only for plain single-sample passes without an app VRS image.
++    */
++   uint32_t cvrs_slot = 0;
++   bool cvrs_applied = false;
++   if (!(pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) && !inside_meta_op && !msrtss && !vrs_att.iview &&
++       pRenderingInfo->colorAttachmentCount)
++      cvrs_slot = radv_xclipse_cvrs_begin(cmd_buffer, pRenderingInfo, &color_att[0], &ds_att, &cvrs_applied);
++
+    if (!inside_meta_op)
+       radv_meta_end(cmd_buffer);
+ 
+@@ -11761,6 +11781,15 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
+    render->gfx12_has_hiz = gfx12_has_hiz;
+    render->vrs_att = vrs_att;
+    render->vrs_texel_size = vrs_texel_size;
++   if (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) {
++      render->xclipse_cvrs = cmd_buffer->state.xclipse_cvrs_suspended;
++      render->xclipse_cvrs_slot = cmd_buffer->state.xclipse_cvrs_suspended_slot;
++   } else {
++      render->xclipse_cvrs = cvrs_applied;
++      render->xclipse_cvrs_slot = cvrs_slot;
++   }
++   cmd_buffer->state.xclipse_cvrs_suspended = false;
++   cmd_buffer->state.xclipse_cvrs_suspended_slot = 0;
+    cmd_buffer->state.dirty |= RADV_CMD_DIRTY_BINNING_STATE | RADV_CMD_DIRTY_DEPTH_BIAS_STATE |
+                               RADV_CMD_DIRTY_DEPTH_STENCIL_STATE | RADV_CMD_DIRTY_CB_RENDER_STATE |
+                               RADV_CMD_DIRTY_MSAA_STATE | RADV_CMD_DIRTY_PS_STATE | RADV_CMD_DIRTY_PS_EPILOG_SHADER |
+@@ -11917,8 +11946,21 @@ radv_cmd_buffer_end_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRender
+    if (render->flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT))
+       need_resolve = false;
+ 
++   const bool suspending = render->flags & VK_RENDERING_SUSPENDING_BIT;
++   const bool cvrs_applied = render->xclipse_cvrs;
++   const uint32_t cvrs_slot = render->xclipse_cvrs_slot;
++   struct radv_image_view *cvrs_color = render->color_att_count ? render->color_att[0].iview : NULL;
++   const VkImageLayout cvrs_layout = render->color_att_count ? render->color_att[0].layout : VK_IMAGE_LAYOUT_UNDEFINED;
++   const VkExtent2D cvrs_extent = render->area.extent;
++
+    radv_cmd_buffer_reset_rendering(cmd_buffer);
+ 
++   cmd_buffer->state.xclipse_cvrs_suspended = suspending && cvrs_applied;
++   cmd_buffer->state.xclipse_cvrs_suspended_slot = suspending ? cvrs_slot : 0;
++
++   if (!suspending && cvrs_slot && cvrs_color)
++      radv_xclipse_cvrs_analyze(cmd_buffer, cvrs_slot, cvrs_color, cvrs_layout, cvrs_extent, cvrs_applied);
++
+    if (need_resolve)
+       radv_cmd_buffer_resolve_rendering(cmd_buffer, &rendering_info);
+ 
+diff --git a/src/amd/vulkan/radv_cmd_buffer.h b/src/amd/vulkan/radv_cmd_buffer.h
+index 6dbc9ae..eaa0b6a 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.h
++++ b/src/amd/vulkan/radv_cmd_buffer.h
+@@ -199,6 +199,8 @@ struct radv_rendering_state {
+    bool gfx12_has_hiz;
+    struct radv_attachment vrs_att;
+    VkExtent2D vrs_texel_size;
++   bool xclipse_cvrs;         /* content tile map copied into the HTILE: combiner on */
++   uint8_t xclipse_cvrs_slot; /* slot + 1 to analyse when the pass ends, 0 = none */
+ };
+ 
+ struct radv_push_descriptor_set {
+@@ -324,6 +326,9 @@ struct radv_cmd_state {
+    struct radv_index_buffer_state index_buffer;
+    struct radv_cond_render_state cond_render;
+    struct radv_rendering_state render;
++   /* Content VRS state carried from a suspended pass to the one resuming it. */
++   bool xclipse_cvrs_suspended;
++   uint8_t xclipse_cvrs_suspended_slot;
+    struct radv_meta_saved_state meta;
+ 
+    enum ac_barrier_flags flush_bits;
+diff --git a/src/amd/vulkan/radv_xclipse_vrs.c b/src/amd/vulkan/radv_xclipse_vrs.c
+index 8d72a6e..5e7b952 100644
+--- a/src/amd/vulkan/radv_xclipse_vrs.c
++++ b/src/amd/vulkan/radv_xclipse_vrs.c
+@@ -36,6 +36,18 @@ static const enum radv_force_vrs vrs_ladder[] = {
+ 
+ static const char *const vrs_names[] = {"1x1", "2x1", "2x2"};
+ 
++/* Content mode: the ladder is the tolerance of the per-tile choice (1/1000 of the tile brightness).
++ * Measured on rendered sequences: 10 is visually lossless (~1/3 of the pixel work saved), 20 costs
++ * ~1 dB of PSNR for ~1/2 saved, 40 is visibly softer on fine detail for ~2/3 saved. */
++static const uint32_t cvrs_tau_ladder[] = {0, 10, 20, 40};
++static const char *const cvrs_names[] = {"off", "tau10", "tau20", "tau40"};
++
++static const char *
++level_name(const struct radv_xclipse_vrs *g, unsigned level)
++{
++   return g->mode == RADV_XCLIPSE_VRS_CONTENT_AUTO ? cvrs_names[level] : vrs_names[level];
++}
++
+ static const char *
+ vrs_option(const char *env, const char *prop, char *buf, size_t size)
+ {
+@@ -71,10 +83,17 @@ static void
+ vrs_set_level(struct radv_device *device, struct radv_xclipse_vrs *g, unsigned level, const char *why)
+ {
+    if (g->log || level != g->level)
+-      mesa_logi("radv/xclipse vrs: %s -> %s (%s, base %u us)", vrs_names[g->level], vrs_names[level], why,
++      mesa_logi("radv/xclipse vrs: %s -> %s (%s, base %u us)", level_name(g, g->level), level_name(g, level), why,
+                 g->base_us);
++   if (g->mode == RADV_XCLIPSE_VRS_CONTENT_AUTO) {
++      /* Maps computed before the analysis was switched off describe old frames. */
++      if (g->level == 0 && level > 0)
++         p_atomic_inc(&g->gen);
++      p_atomic_set(&g->tau_pm, cvrs_tau_ladder[level]);
++   } else {
++      p_atomic_set(&device->force_vrs, vrs_ladder[level]);
++   }
+    g->level = level;
+-   p_atomic_set(&device->force_vrs, vrs_ladder[level]);
+    g->settle = VRS_SETTLE_FRAMES;
+    g->count = 0;
+ }
+@@ -96,6 +115,38 @@ radv_xclipse_vrs_init(struct radv_device *device)
+    const char *log = vrs_option("RADV_XCLIPSE_VRS_LOG", "debug.radv_xclipse_vrs_log", logbuf, sizeof(logbuf));
+    g->log = log && atoi(log) != 0;
+ 
++   if (!strcmp(mode, "content") || !strcmp(mode, "content-auto") || !strcmp(mode, "2")) {
++      char taubuf[128] = {0};
++      const char *tau = vrs_option("RADV_XCLIPSE_VRS_TAU", "debug.radv_xclipse_vrs_tau", taubuf, sizeof(taubuf));
++      const bool adaptive = !strcmp(mode, "content-auto") || !strcmp(mode, "2");
++      int tau_pm = tau ? atoi(tau) : (adaptive ? 20 : 10);
++      tau_pm = CLAMP(tau_pm, 1, 100);
++
++      mtx_init(&g->mtx, mtx_plain);
++      /* Every depth buffer gets the VRS layout of HTILE (the rate bits live there), exactly as
++       * when an application enables attachment shading rates itself. */
++      device->vk.enabled_features.attachmentFragmentShadingRate = true;
++      /* Shaders get the per-vertex rate output at 1x1, so the force path (which programs the
++       * combiners) is taken and the HTILE combiner can be switched on per pass. */
++      device->force_vrs = RADV_FORCE_VRS_1x1;
++
++      if (adaptive) {
++         g->mode = RADV_XCLIPSE_VRS_CONTENT_AUTO;
++         g->max_level = tau_pm <= 10 ? 1 : tau_pm <= 20 ? 2 : 3;
++         g->backoff_s = VRS_BACKOFF_MIN_S;
++         g->settle = VRS_SETTLE_FRAMES;
++         g->tau_pm = 0;
++         mesa_logi("radv/xclipse vrs: content-adaptive, ladder off..%s", cvrs_names[g->max_level]);
++         return RADV_XCLIPSE_VRS_CONTENT_AUTO;
++      }
++
++      g->mode = RADV_XCLIPSE_VRS_CONTENT;
++      g->tau_pm = tau_pm;
++      g->gen = 1;
++      mesa_logi("radv/xclipse vrs: content, tau %d/1000", tau_pm);
++      return RADV_XCLIPSE_VRS_CONTENT;
++   }
++
+    if (!strcmp(mode, "auto") || !strcmp(mode, "1")) {
+       const char *max = vrs_option("RADV_XCLIPSE_VRS_MAX", "debug.radv_xclipse_vrs_max", maxbuf, sizeof(maxbuf));
+       mtx_init(&g->mtx, mtx_plain);
+@@ -104,7 +155,7 @@ radv_xclipse_vrs_init(struct radv_device *device)
+       g->backoff_s = VRS_BACKOFF_MIN_S;
+       g->settle = VRS_SETTLE_FRAMES;
+       device->force_vrs = RADV_FORCE_VRS_1x1;
+-      mesa_logi("radv/xclipse vrs: adaptive, ladder 1x1..%s", vrs_names[g->max_level]);
++      mesa_logi("radv/xclipse vrs: adaptive, ladder 1x1..%s", level_name(g, g->max_level));
+       return RADV_XCLIPSE_VRS_AUTO;
+    }
+ 
+@@ -127,7 +178,7 @@ radv_xclipse_vrs_frame(struct radv_device *device)
+ {
+    struct radv_xclipse_vrs *g = &device->xclipse_vrs;
+ 
+-   if (g->mode != RADV_XCLIPSE_VRS_AUTO)
++   if (g->mode != RADV_XCLIPSE_VRS_AUTO && g->mode != RADV_XCLIPSE_VRS_CONTENT_AUTO)
+       return;
+ 
+    /* Never stall a present on the governor. */
+@@ -171,7 +222,7 @@ radv_xclipse_vrs_frame(struct radv_device *device)
+          g->probe = 0;
+          g->ref_us = med;
+          if (g->log)
+-            mesa_logi("radv/xclipse vrs: keep %s (%u us)", vrs_names[g->level], med);
++            mesa_logi("radv/xclipse vrs: keep %s (%u us)", level_name(g, g->level), med);
+       } else {
+          g->probe = 0;
+          g->ref_us = g->base_us;
+@@ -192,7 +243,7 @@ radv_xclipse_vrs_frame(struct radv_device *device)
+          g->next_coarser_ns = now + (uint64_t)g->backoff_s * 1000000000ull;
+          g->next_finer_ns = now + (uint64_t)VRS_FINER_PERIOD_S * 1000000000ull;
+          if (g->log)
+-            mesa_logi("radv/xclipse vrs: finer %s is free (%u us)", vrs_names[g->level], med);
++            mesa_logi("radv/xclipse vrs: finer %s is free (%u us)", level_name(g, g->level), med);
+       } else {
+          g->probe = 0;
+          g->ref_us = g->base_us;
+@@ -242,6 +293,12 @@ out:
+ void
+ radv_xclipse_vrs_finish(struct radv_device *device)
+ {
+-   if (device->xclipse_vrs.mode == RADV_XCLIPSE_VRS_AUTO)
+-      mtx_destroy(&device->xclipse_vrs.mtx);
++   struct radv_xclipse_vrs *g = &device->xclipse_vrs;
++
++   if (radv_xclipse_vrs_is_content(g))
++      radv_xclipse_cvrs_finish(device);
++
++   if (g->mode == RADV_XCLIPSE_VRS_AUTO || radv_xclipse_vrs_is_content(g))
++      mtx_destroy(&g->mtx);
++   g->mode = RADV_XCLIPSE_VRS_OFF;
+ }
+diff --git a/src/amd/vulkan/radv_xclipse_vrs.h b/src/amd/vulkan/radv_xclipse_vrs.h
+index c478a90..bbb6c10 100644
+--- a/src/amd/vulkan/radv_xclipse_vrs.h
++++ b/src/amd/vulkan/radv_xclipse_vrs.h
+@@ -20,6 +20,46 @@ enum radv_xclipse_vrs_mode {
+    RADV_XCLIPSE_VRS_OFF = 0,
+    RADV_XCLIPSE_VRS_FIXED,
+    RADV_XCLIPSE_VRS_AUTO,
++   RADV_XCLIPSE_VRS_CONTENT,      /* per-tile rate from image content, fixed tolerance */
++   RADV_XCLIPSE_VRS_CONTENT_AUTO, /* per-tile rate, tolerance driven by the frame-time governor */
++};
++
++/* Content-adaptive shading rate ("VRS contenu").
++ *
++ * For a render pass that has a depth buffer with HTILE and a sampled colour target, the colour
++ * target is analysed once the pass ends: a compute shader estimates, for every 8x8 tile, the error
++ * each coarse rate (2x1, 1x2, 2x2) would add, and keeps the cheapest rate whose error stays below
++ * a brightness-relative tolerance tau. The next time the same pass begins, that map is written
++ * into the VRS bits of the depth HTILE and the HTILE rate combiner is turned on, so flat or blurred
++ * tiles are shaded once per 2 or 4 pixels and detailed tiles keep full rate.
++ *
++ * The map is only a hint: it is recomputed every frame from what was actually rendered, any
++ * pass that does not qualify keeps full rate, and shaders that cannot run coarse (sample shading,
++ * sample mask, interlock) are forced to 1x1 by the hardware combiners as before.
++ */
++#define RADV_XCLIPSE_CVRS_SLOTS   8
++#define RADV_XCLIPSE_CVRS_MAX_DIM 4096
++#define RADV_XCLIPSE_CVRS_MIN_DIM 128
++
++struct radv_image;
++struct radv_image_view;
++struct radv_device_memory;
++
++struct radv_xclipse_cvrs_slot {
++   /* Identity of the pass: depth view and first colour view (pointers are only compared). */
++   const void *ds_image;
++   const void *color_image;
++   uint64_t color_addr;
++   uint32_t ds_sub;    /* base mip | base layer << 8 */
++   uint32_t color_sub;
++   /* Rate map, R8_UINT, one texel per 8x8 tile, fixed size so that it is never reallocated. */
++   struct radv_image *image;
++   struct radv_device_memory *mem;
++   struct radv_image_view *view;
++   uint32_t w, h;     /* pass extent the map was computed for */
++   uint32_t gen;
++   uint32_t lru;
++   bool valid;
+ };
+ 
+ /* Adaptive shading-rate governor.
+@@ -61,10 +101,24 @@ struct radv_xclipse_vrs {
+    uint64_t next_coarser_ns;
+    uint64_t next_finer_ns;
+    uint64_t last_probe_ns;
++
++   /* Content-adaptive rate. */
++   uint32_t tau_pm;   /* tolerance in 1/1000, 0 = off; read without the lock */
++   uint32_t gen;      /* bumped when maps computed earlier must not be used anymore */
++   uint32_t lru_clock;
++   struct radv_xclipse_cvrs_slot slots[RADV_XCLIPSE_CVRS_SLOTS];
+ };
+ 
+ enum radv_xclipse_vrs_mode radv_xclipse_vrs_init(struct radv_device *device);
+ void radv_xclipse_vrs_frame(struct radv_device *device);
+ void radv_xclipse_vrs_finish(struct radv_device *device);
++/* Frees the content tile maps (meta/radv_meta_xclipse_cvrs.c). */
++void radv_xclipse_cvrs_finish(struct radv_device *device);
++
++static inline bool
++radv_xclipse_vrs_is_content(const struct radv_xclipse_vrs *g)
++{
++   return g->mode == RADV_XCLIPSE_VRS_CONTENT || g->mode == RADV_XCLIPSE_VRS_CONTENT_AUTO;
++}
+ 
+ #endif /* RADV_XCLIPSE_VRS_H */
+-- 
+2.43.0
+

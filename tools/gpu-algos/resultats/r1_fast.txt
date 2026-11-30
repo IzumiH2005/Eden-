@@ -1,0 +1,7 @@
+fast   u-21           cout 0.501  vs ref 34.78 dB  vs natif 33.61 dB  pire tuile(p99) 26.44 dB
+fast   u-22           cout 0.252  vs ref 32.16 dB  vs natif 31.34 dB  pire tuile(p99) 24.00 dB
+fast   cas-0.5        cout 0.500  vs ref 36.47 dB  vs natif 35.71 dB  pire tuile(p99) 26.98 dB
+fast   cas-0.5-x      cout 0.503  vs ref 37.65 dB  vs natif 37.72 dB  pire tuile(p99) 26.50 dB
+fast   cas-0.375-x    cout 0.378  vs ref 34.43 dB  vs natif 33.80 dB  pire tuile(p99) 25.58 dB
+fast   cas-0.3-x      cout 0.302  vs ref 33.05 dB  vs natif 32.30 dB  pire tuile(p99) 24.82 dB
+fast   orc-0.5-x      cout 0.502  vs ref 39.88 dB  vs natif 40.85 dB  pire tuile(p99) 30.34 dB

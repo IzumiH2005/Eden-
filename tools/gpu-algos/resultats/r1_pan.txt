@@ -1,0 +1,7 @@
+pan    u-21           cout 0.502  vs ref 33.93 dB  vs natif 33.07 dB  pire tuile(p99) 25.46 dB
+pan    u-22           cout 0.254  vs ref 31.37 dB  vs natif 30.59 dB  pire tuile(p99) 21.99 dB
+pan    cas-0.5        cout 0.500  vs ref 35.98 dB  vs natif 36.33 dB  pire tuile(p99) 27.14 dB
+pan    cas-0.5-x      cout 0.502  vs ref 37.11 dB  vs natif 38.77 dB  pire tuile(p99) 27.20 dB
+pan    cas-0.375-x    cout 0.377  vs ref 34.11 dB  vs natif 34.19 dB  pire tuile(p99) 25.82 dB
+pan    cas-0.3-x      cout 0.302  vs ref 32.62 dB  vs natif 32.31 dB  pire tuile(p99) 24.60 dB
+pan    orc-0.5-x      cout 0.502  vs ref 37.75 dB  vs natif 40.00 dB  pire tuile(p99) 27.72 dB
