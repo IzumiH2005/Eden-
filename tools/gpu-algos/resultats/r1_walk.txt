@@ -1,0 +1,7 @@
+walk   u-21           cout 0.503  vs ref 33.62 dB  vs natif 32.78 dB  pire tuile(p99) 24.64 dB
+walk   u-22           cout 0.254  vs ref 31.24 dB  vs natif 30.46 dB  pire tuile(p99) 21.72 dB
+walk   cas-0.5        cout 0.500  vs ref 35.81 dB  vs natif 36.66 dB  pire tuile(p99) 26.60 dB
+walk   cas-0.5-x      cout 0.502  vs ref 36.35 dB  vs natif 38.14 dB  pire tuile(p99) 26.22 dB
+walk   cas-0.375-x    cout 0.377  vs ref 33.80 dB  vs natif 34.06 dB  pire tuile(p99) 25.19 dB
+walk   cas-0.3-x      cout 0.303  vs ref 32.41 dB  vs natif 32.23 dB  pire tuile(p99) 24.15 dB
+walk   orc-0.5-x      cout 0.502  vs ref 37.31 dB  vs natif 40.28 dB  pire tuile(p99) 27.23 dB

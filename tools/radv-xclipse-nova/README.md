@@ -10,7 +10,8 @@ Build de [radv-xclipse](https://github.com/JimVulkan/radv-xclipse) **v1.9.0** (J
 Nova corrige quatre défauts de rendu de radv-xclipse (actifs par défaut, tous jeux et tous
 émulateurs, section 0), garde le GPU alimenté entre deux envois de travail (section 0 bis) et est
 compilé plus agressivement. Le **shading adaptatif** (`debug.radv_xclipse_vrs`, désactivé par
-défaut, section 0 ter) réduit le travail par image quand le GPU limite les FPS. Le **profil Nova**
+défaut, section 0 ter) réduit le travail par image quand le GPU limite les FPS ; en mode **contenu**
+(section 0 quater), il le réduit zone par zone d'après ce que montre l'image. Le **profil Nova**
 (`debug.radv_xclipse_nova`, désactivé par défaut) active en plus les fonctions du Xclipse 540
 que radv-xclipse laisse de côté.
 
@@ -165,6 +166,48 @@ scène qui alterne léger et lourd. **Le VRS n'a jamais été testé sur un vrai
 registres sont aux bonnes adresses d'après les en-têtes du noyau Samsung, mais si l'image se
 dégrade ou plante, revenir à `off`.
 
+## 0 quater. VRS contenu (désactivé par défaut)
+
+Le régulateur de la section 0 ter donne le même taux à toute l'image. Le mode **contenu** choisit le taux pour
+chaque zone de 8×8 pixels d'après l'image que le jeu vient de dessiner : les zones unies (ciel, murs, sol, ombres)
+passent en 2x1, 1x2 ou 2x2, les zones détaillées (contours, textes, feuillages) restent en 1x1.
+
+1. À la fin de chaque passe de rendu qui a une couleur et une profondeur, un petit shader de calcul lit l'image
+   terminée et mesure, dans chaque zone, le détail horizontal et vertical (écarts entre pixels voisins).
+2. Il en déduit l'erreur qu'ajouterait chaque taux et garde le moins coûteux dont l'erreur reste sous un seuil. Le
+   seuil suit la luminosité de la zone : l'œil remarque moins un écart dans une zone claire.
+3. La carte des taux est appliquée à la passe suivante sur les mêmes images, donc à l'image suivante. Une zone déjà
+   calculée en 2x1 est mesurée avec un pas de 2 pixels, pour qu'elle ne paraisse pas plus unie qu'elle ne l'est et
+   ne descende pas d'image en image.
+
+L'analyse coûte environ 1,6 lecture de texture par pixel, une fois par passe. L'algorithme, ses constantes et les
+mesures sont dans [`tools/gpu-algos`](../gpu-algos/). Sur le banc d'essai, à τ = 10 ‰, le calcul des couleurs baisse
+d'un tiers pour moins de 1 dB de PSNR ; à τ = 20 ‰, de 45 à 48 % pour 2 à 5 dB selon le mouvement.
+
+| Commande | Effet |
+|---|---|
+| `adb shell setprop debug.radv_xclipse_vrs content` | VRS contenu, seuil fixe (10 ‰ par défaut) |
+| `adb shell setprop debug.radv_xclipse_vrs content-auto` | le régulateur de la section 0 ter choisit le seuil (coupé → 10 → 20 ‰) et ne le garde que si les FPS y gagnent |
+| `adb shell setprop debug.radv_xclipse_vrs_tau 20` | seuil en ‰, de 1 à 100. Plus haut = plus rapide et moins fin. En `content-auto`, c'est le plafond : jusqu'à 10 → 10, jusqu'à 20 → 20 (défaut), au-delà → 40 |
+| `adb shell setprop debug.radv_xclipse_vrs off` | coupé (défaut) |
+
+La variable d'environnement `RADV_XCLIPSE_VRS_TAU` remplace `debug.radv_xclipse_vrs_tau` hors Android. À relancer le
+jeu après le réglage. Dans le journal : `radv/xclipse vrs: content, tau 10/1000` ou
+`content-adaptive, ladder off..tau20`.
+
+Restent en 1x1 :
+
+- l'interface (dessins en 2D) et les shaders exclus par la section 0 ter (`discard`, écriture de profondeur, etc.) ;
+- les passes sans profondeur, en MSAA ou en multivue, les images de moins de 128 ou de plus de 4096 pixels de côté,
+  les formats de couleur autres que RGBA 8, 10 ou 16 bits et R11G11B10 ;
+- la première image de chaque cible, les command buffers secondaires et les passes reprises dans un autre command
+  buffer.
+
+Le mode active les métadonnées VRS des images de profondeur : celles sans stencil perdent une petite optimisation
+de compression, un léger coût même quand la carte ne sert pas. **Pas testé sur un vrai Xclipse** : si le 540
+ignorait les taux de la profondeur, l'image resterait normale avec l'analyse en plus ; si l'image se dégrade ou
+plante, revenir à `off`.
+
 ## 1. Mesurer d'abord : qui limite les FPS ?
 
 Un pilote ne peut accélérer que le travail du GPU. Si l'émulateur attend le **processeur**
@@ -281,6 +324,7 @@ que les autres leviers sont déjà utilisés, ou hors de portée d'un pilote Vul
 | Corrections de rendu | — | écritures du processeur, blending double source, textures BC écrites par le jeu, pixels NaN (section 0), actives |
 | Alimentation du GPU | coupée à chaque pause | maintenue tant que le jeu tourne (section 0 bis), active |
 | Shading adaptatif | — | `debug.radv_xclipse_vrs` auto / 2x1 / 2x2, désactivé par défaut (section 0 ter) |
+| VRS contenu | — | `debug.radv_xclipse_vrs` content / content-auto, désactivé par défaut (section 0 quater) |
 
 La compilation seule réduit le coût CPU du pilote (enregistrement des commandes, compilation
 des shaders par ACO, donc un peu moins de saccades) : quelques pourcents du temps passé dans le

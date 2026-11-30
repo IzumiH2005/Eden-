@@ -1,0 +1,5 @@
+strafe cas-0.5-x      cout 0.502  vs ref 36.84 dB  vs natif 38.35 dB  pire tuile(p99) 26.75 dB  changements de taux 10.2%
+strafe cas-0.5-x-g    cout 0.503  vs ref 36.98 dB  vs natif 38.41 dB  pire tuile(p99) 27.05 dB  changements de taux 12.0%
+strafe cas-0.5-x-h    cout 0.502  vs ref 36.67 dB  vs natif 38.05 dB  pire tuile(p99) 26.68 dB  changements de taux 9.9%
+strafe cas-0.5-x-g-h  cout 0.502  vs ref 37.00 dB  vs natif 38.49 dB  pire tuile(p99) 27.33 dB  changements de taux 10.8%
+strafe orc-0.5-x      cout 0.502  vs ref 37.77 dB  vs natif 40.04 dB  pire tuile(p99) 27.65 dB  changements de taux 13.9%

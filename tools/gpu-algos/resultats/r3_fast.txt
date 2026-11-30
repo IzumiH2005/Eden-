@@ -1,0 +1,7 @@
+fast   cas-0.5-x-g    cout 0.503  vs ref 38.40 dB  vs natif 38.67 dB  pire tuile(p99) 27.44 dB  changements de taux 16.7%
+cas-0.5-x-g-l cout nominal par image 0.49 0.44 0.44 0.46 0.48 0.49 0.50 0.50 0.50 0.50 0.50 0.50 0.50 0.50 0.50 0.50 0.50 0.50 0.50 0.50
+fast   cas-0.5-x-g-l  cout 0.503  vs ref 38.41 dB  vs natif 38.68 dB  pire tuile(p99) 27.46 dB  changements de taux 16.8%
+fast   cas-t-0.01-x-g cout 0.655  vs ref 42.98 dB  vs natif 48.11 dB  pire tuile(p99) 30.29 dB  changements de taux 7.2%
+fast   cas-t-0.02-x-g cout 0.522  vs ref 38.92 dB  vs natif 39.41 dB  pire tuile(p99) 27.75 dB  changements de taux 16.0%
+fast   cas-t-0.04-x-g cout 0.299  vs ref 33.16 dB  vs natif 32.46 dB  pire tuile(p99) 25.06 dB  changements de taux 12.1%
+fast   u-11           cout 1.000  vs ref 43.93 dB  vs natif inf dB  pire tuile(p99) 31.10 dB  changements de taux 0.0%

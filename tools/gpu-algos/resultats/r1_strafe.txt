@@ -1,0 +1,7 @@
+strafe u-21           cout 0.502  vs ref 33.91 dB  vs natif 33.06 dB  pire tuile(p99) 25.39 dB
+strafe u-22           cout 0.254  vs ref 31.70 dB  vs natif 30.89 dB  pire tuile(p99) 22.40 dB
+strafe cas-0.5        cout 0.501  vs ref 36.06 dB  vs natif 36.55 dB  pire tuile(p99) 26.93 dB
+strafe cas-0.5-x      cout 0.502  vs ref 36.84 dB  vs natif 38.35 dB  pire tuile(p99) 26.75 dB
+strafe cas-0.375-x    cout 0.377  vs ref 34.20 dB  vs natif 34.39 dB  pire tuile(p99) 25.73 dB
+strafe cas-0.3-x      cout 0.302  vs ref 32.86 dB  vs natif 32.65 dB  pire tuile(p99) 24.77 dB
+strafe orc-0.5-x      cout 0.502  vs ref 37.77 dB  vs natif 40.04 dB  pire tuile(p99) 27.65 dB

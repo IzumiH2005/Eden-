@@ -1,0 +1,5 @@
+fast   cas-0.5-x      cout 0.503  vs ref 37.65 dB  vs natif 37.72 dB  pire tuile(p99) 26.50 dB  changements de taux 13.7%
+fast   cas-0.5-x-g    cout 0.503  vs ref 38.40 dB  vs natif 38.67 dB  pire tuile(p99) 27.44 dB  changements de taux 16.7%
+fast   cas-0.5-x-h    cout 0.503  vs ref 37.28 dB  vs natif 37.25 dB  pire tuile(p99) 26.44 dB  changements de taux 11.3%
+fast   cas-0.5-x-g-h  cout 0.503  vs ref 37.83 dB  vs natif 37.96 dB  pire tuile(p99) 27.24 dB  changements de taux 13.7%
+fast   orc-0.5-x      cout 0.502  vs ref 39.88 dB  vs natif 40.85 dB  pire tuile(p99) 30.34 dB  changements de taux 20.4%

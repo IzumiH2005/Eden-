@@ -4,9 +4,9 @@
 #
 # Driver changes (patches/): rendering fixes, on by default (host write ordering before submit,
 # dual-source PS epilogs for the GFX10.3 SX, BC texel-view coherence, NaN at the colour export,
-# GPU power hold between submissions); opt-in adaptive shading rate driven by the measured
-# frame time (debug.radv_xclipse_vrs); opt-in RDNA3 ISA features and the
-# debug.radv_xclipse_nova profile (wave32, WGP always-on). Build differences from radv-xclipse's
+# GPU power hold between submissions); opt-in shading rate driven by the measured frame time
+# or by the content of the previous frame (debug.radv_xclipse_vrs); opt-in RDNA3 ISA features
+# and the debug.radv_xclipse_nova profile (wave32, WGP always-on). Build differences from radv-xclipse's
 # own build.sh:
 #   - buildtype release (-O3) instead of debugoptimized (-O2 -g)
 #   - no LTO: Mesa refuses it (meson.build: "Building Mesa with LTO is not supported")
@@ -64,7 +64,7 @@ ninja -C "$BUILD" src/amd/vulkan/libvulkan_radeon.so
 
 MESA="$(cat "$SRC/VERSION")"
 NOVA_NAME="RADV Xclipse Nova (Mesa $MESA, Exynos 1580)" \
-NOVA_DESCRIPTION="radv-xclipse v1.9.0 for the Exynos 1580 / Xclipse 540 (Galaxy A56): -O3, Cortex-A720, rendering fixes (host write ordering, dual-source epilogs, BC texel views, NaN at the colour export), GPU power hold between submissions, opt-in adaptive shading rate (debug.radv_xclipse_vrs), opt-in Nova profile (debug.radv_xclipse_nova)." \
+NOVA_DESCRIPTION="radv-xclipse v1.9.0 for the Exynos 1580 / Xclipse 540 (Galaxy A56): -O3, Cortex-A720, rendering fixes (host write ordering, dual-source epilogs, BC texel views, NaN at the colour export), GPU power hold between submissions, opt-in adaptive and content-driven shading rate (debug.radv_xclipse_vrs), opt-in Nova profile (debug.radv_xclipse_nova)." \
 NOVA_AUTHOR="JimVulkan (radv-xclipse), EdEn.claude (Nova build)" \
 NOVA_ZIP_PREFIX="radv-xclipse-nova-a56" \
 python3 "$SRC/android/package.py" "$BUILD/vulkan.radeon.so" "$HERE/dist"

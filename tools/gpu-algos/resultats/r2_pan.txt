@@ -1,0 +1,5 @@
+pan    cas-0.5-x      cout 0.502  vs ref 37.11 dB  vs natif 38.77 dB  pire tuile(p99) 27.20 dB  changements de taux 7.4%
+pan    cas-0.5-x-g    cout 0.502  vs ref 37.11 dB  vs natif 38.77 dB  pire tuile(p99) 27.20 dB  changements de taux 7.4%
+pan    cas-0.5-x-h    cout 0.502  vs ref 36.96 dB  vs natif 38.50 dB  pire tuile(p99) 27.20 dB  changements de taux 7.1%
+pan    cas-0.5-x-g-h  cout 0.502  vs ref 36.96 dB  vs natif 38.50 dB  pire tuile(p99) 27.20 dB  changements de taux 7.1%
+pan    orc-0.5-x      cout 0.502  vs ref 37.75 dB  vs natif 40.00 dB  pire tuile(p99) 27.72 dB  changements de taux 9.8%
