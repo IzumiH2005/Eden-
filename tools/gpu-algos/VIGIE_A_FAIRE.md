@@ -35,7 +35,7 @@ l'appareil ce qui corrige réellement.
 | `vigieenergy.py` | Énergie de clignotement par image, images nécessaires par bras d'un test A/B | fait |
 | `vigieport.py` | Le détecteur découpé en étapes GPU (S1 à S6), formats du GPU (half float, sommes en virgule fixe), plus la partie hôte (événements, énergie) | **validé** (§4.1), résultat dans `resultats/port.txt` |
 | `vigiesim.py`, `vigiesim2.py` | Simulation du contrôleur : tests, déclenchement, recherche du remède | **fait** (§4.2), résultats dans `resultats/sim.txt` et `resultats/sim2.txt` |
-| patch `0012` du pilote | Détecteur GPU, remèdes, contrôleur | **à écrire**. Le numéro 0011 est pris par les positions invariantes (§4.0) |
+| patch `0012` du pilote | Détecteur GPU, remèdes, contrôleur | **écrit et compilé** (§4.3). Le numéro 0011 est pris par les positions invariantes (§4.0) |
 
 `cache/` n'est pas versionné. Le premier lancement rend la scène (quelques minutes), puis `vigiefeat.py` recrée le
 fichier d'événements.
@@ -124,7 +124,7 @@ position de sortie de chaque shader de sommets, d'évaluation de tessellation, d
 traitée comme invariante, et `nir_propagate_invariant` marque exactes toutes les opérations qui y mènent. Deux
 pipelines qui dessinent la même géométrie obtiennent alors la même profondeur au bit près. Propriété
 `debug.radv_xclipse_invpos` : `1` (défaut) actif, `0` coupé. Elle fait partie de la clé du compilateur, donc le cache
-de shaders suit le réglage. **Pas encore compilé** (voir §4.4).
+de shaders suit le réglage. **Compilé** avec la v9, pas encore testé sur l'appareil.
 
 ### 4.1 Fait : `vigieport.py` validé
 
@@ -215,7 +215,36 @@ Mesures :
 - taux de faux « remède efficace » (λ = 0) ;
 - puissance selon λ (1/8, 1/30, 1/120), pour chaque fond (walk, fast, walk_shake, walk_fx).
 
-### 4.3 Patch 0012 du pilote
+### 4.3 Fait : patch 0012 du pilote
+
+Écrit et compilé (v9). Ce qui diffère du plan ci-dessous :
+
+- **Une mémoire par adresse au lieu d'images.** Toutes les données du détecteur (couches basse résolution en
+  `vec4` float 32 bits, luminance au 1/2 et au 1/4, min / max, vecteurs) sont dans un seul tampon GPU, et le
+  contrôle et l'anneau de tuiles dans un tampon visible par l'hôte. Les shaders y accèdent par adresse
+  (`load_global`, `store_global`, atomiques globales). Seul S1 lit une image : celle qui va être présentée.
+- **Valeurs en 32 bits** au lieu des half float de `vigieport.py`. L'écart attendu est négligeable, mais il n'a
+  pas été mesuré.
+- **Une étape S1b** calcule la luminance au 1/2 et au 1/4 dans un dispatch à part, au lieu de la mémoire partagée de S1.
+- **S1 fait une vraie moyenne 8×8** (64 lectures `txf` par pixel bas), plus exacte que les 4 lectures bilinéaires
+  prévues.
+- **S3** cherche le décalage avec un seul groupe de 256 invocations : chaque candidat est sommé par toutes les
+  invocations, puis réduit en mémoire partagée par l'invocation 0.
+- **Les tests du contrôleur** sont ceux du second essai (§4.2) : Wilcoxon unilatéral, regard toutes les 10 quadruplets
+  jusqu'à 120, seuil z = 2,638 (0,05 / 12), confirmation d'un remède seul par un second test, seuil de
+  déclenchement 0,10, attente de 60 s doublée jusqu'à 960 s, durée maximale des tests doublée jusqu'à 240
+  quadruplets après « aucun effet ».
+- **Remèdes** : R1 à R5 comme prévu, mais R3 vide les caches **à la fin** de chaque command buffer seulement (RADV
+  les invalide déjà au début de chaque soumission). R6 (décompression forcée) n'est pas fait.
+- **Point d'accroche** : `radv_CmdPipelineBarrier2`, pour toute barrière d'image vers `PRESENT_SRC_KHR` hors
+  rendu, sur la file graphique. Le présent est compté dans `radv_QueueSignalReleaseImageANDROID`, à côté du
+  régulateur VRS.
+
+**Vérifié :** les sept shaders passent `nir_validate_shader` (`tools/radv-xclipse-nova/tests/test_vigie.c`, avec une
+construction Mesa pour le PC) ; le pilote Android compile sans avertissement. **Pas vérifié :** leur compilation par
+ACO, le coût réel, la lecture du tampon hôte par le processeur et le comportement du contrôleur sur le téléphone.
+
+#### Le plan d'origine
 
 Source : `build-nova.sh` clone radv-xclipse v1.9.0 et applique `patches/*.patch`. Le patch se fait par-dessus
 0011. Le contrôleur suit le second essai du §4.2 (Wilcoxon, confirmation, seuil 0,10). Le modèle à suivre est le VRS contenu : `src/amd/vulkan/meta/radv_meta_xclipse_cvrs.c` et
@@ -309,6 +338,17 @@ aucun remède n'agit : cause hors du pilote
 ```
 
 ### 4.4 Finir
+
+État au 30 novembre 2026 : compilation faite (NDK r28c, glslang 16.6 compilé depuis ses sources), README du pilote
+à jour (section 0 sexies). `vigieshader.py` n'a pas été écrit : la validation NIR et une relecture ligne à ligne
+contre `vigieport.py` l'ont remplacé. Reste à tester sur l'appareil :
+
+1. `setprop debug.radv_xclipse_vigie log`, un jeu sans clignotement : l'énergie doit rester proche de 0, et le jeu
+   aussi rapide qu'avant (mesurer avec `RADV_PERF`).
+2. Le même avec un jeu qui clignote : l'énergie doit monter.
+3. `auto` sur ce jeu : lire la conclusion dans `adb logcat -s radv-xclipse-vigie`.
+
+#### Ce qui était prévu
 
 1. Écrire `vigieshader.py` : portage numpy des shaders NIR écrits, comparé à `vigieport.py`, comme `shaderport.py`
    pour le VRS.

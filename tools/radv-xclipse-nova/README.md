@@ -15,6 +15,11 @@ défaut, section 0 ter) réduit le travail par image quand le GPU limite les FPS
 (`debug.radv_xclipse_nova`, désactivé par défaut) active en plus les fonctions du Xclipse 540
 que radv-xclipse laisse de côté.
 
+**v9** ajoute deux protections contre les clignotements : les positions calculées de la même façon
+dans tous les pipelines (section 0 quinquies, active par défaut) et **Vigie**, qui mesure le
+clignotement sur l'image affichée et cherche lui-même le remède (section 0 sexies, désactivée par
+défaut). Les deux ont été compilées, mais **aucune n'a encore été testée sur un vrai Xclipse**.
+
 ## 0. Corrections de rendu (actives par défaut)
 
 | Défaut | Ce qu'on voit | Réglage |
@@ -222,8 +227,70 @@ pipelines. Seul le calcul de la position perd cette optimisation, pas les couleu
 correctif 0009 de Peanuts Nova, valable pour tous les jeux et tous les émulateurs.
 
 `debug.radv_xclipse_invpos` : `1` (défaut) actif, `0` coupé. Le réglage fait partie de la clé du compilateur : le
-premier lancement après un changement recompile les shaders. Dans le journal : `[ARM] invpos=1`. **Pas encore
-compilé ni testé sur un vrai Xclipse.**
+premier lancement après un changement recompile les shaders. Dans le journal : `[ARM] invpos=1` (avec
+`debug.radv_xclipse_log 1`). **Compilé, pas encore testé sur un vrai Xclipse.**
+
+## 0 sexies. Vigie, la mesure du clignotement (désactivée par défaut, v9)
+
+Un clignotement, une texture qui saute ou un objet qui disparaît une image ont tous la même signature : pendant une ou
+deux images, une zone sort de ce que montrent l'image d'avant et l'image d'après, alors que ces deux-là sont d'accord
+entre elles. Un mouvement, un changement de plan ou un fondu voulus ne la produisent pas, ou très peu.
+
+**Le détecteur.** Quand le jeu ou l'émulateur passe une image au système pour l'afficher, Nova la compare, réduite au
+huitième, aux deux images gardées avant elle. Il compense d'abord le mouvement de la caméra, puis celui de chaque bloc
+de 4×4 pixels, et additionne, par zone de 8×8, de combien l'image sort de ce que montrent ses deux voisines. Sept
+petits shaders de calcul font ce travail sur le GPU. Le processeur relit le résultat quelques images plus tard, sans
+jamais attendre le GPU, et en tire une « énergie de clignotement » par image. L'algorithme et ses réglages viennent de
+[`tools/gpu-algos`](../gpu-algos/VIGIE_A_FAIRE.md) : sur le banc d'essai, il repère 59 pannes injectées sur 60.
+
+**Le contrôleur** (mode `auto`). Quand l'énergie moyenne des 2 dernières secondes dépasse 0,10, Nova essaie des
+remèdes qui ne changent rien à un rendu correct, en alternant des périodes avec et sans remède. Un test statistique
+(rangs signés de Wilcoxon) décide si le remède fait baisser le clignotement. Nova essaie d'abord tous les remèdes
+ensemble, puis chacun seul du moins cher au plus cher, et ne garde un remède qu'après un second test qui le confirme.
+En simulation, il trouve la bonne réponse dans 90 à 100 % des cas en 3 à 4 minutes, pour un clignotement au moins
+toutes les 30 images. S'il n'en trouve aucun, il l'écrit : la cause est alors hors du pilote (jeu, émulateur,
+traduction des shaders).
+
+| Remède | Ce qu'il fait |
+|---|---|
+| `r1` | chaque barrière du jeu attend toutes les étapes et vide tous les caches |
+| `r2` | la même barrière complète au début et à la fin de chaque rendu, et avant chaque calcul |
+| `r3` | tous les caches écrits et invalidés à la fin de chaque command buffer |
+| `r4` | pas d'effacements rapides |
+| `r5` | pas de regroupement des triangles (binning) |
+
+| Commande | Effet |
+|---|---|
+| `adb shell setprop debug.radv_xclipse_vigie log` | mesure seulement, une ligne toutes les 10 s dans le journal |
+| `adb shell setprop debug.radv_xclipse_vigie auto` | mesure et cherche le remède |
+| `adb shell setprop debug.radv_xclipse_vigie_fix r4,r5` | applique ces remèdes dès le lancement |
+| `adb shell setprop debug.radv_xclipse_vigie off` | coupé (défaut) |
+
+À relancer le jeu après le réglage. Le journal se lit avec `adb logcat -s radv-xclipse-vigie`. On y trouve par
+exemple :
+
+```
+flicker energy 0.184 a frame over 598 frames, 41 events; remedies kept: none
+flicker measured: 0.212 a frame over the last 2 s; testing the remedies together
+the remedies together lower the flicker (40 quads); trying each alone
+r4 alone lowers the flicker (30 quads); confirming
+remedy found, kept until the game closes: r4. To apply it from launch: adb shell setprop debug.radv_xclipse_vigie_fix r4
+```
+
+ou :
+
+```
+no remedy changes the flicker measured (120 quads): the cause is outside the driver (game, emulator, shader translation); next try in 60 s
+```
+
+Coût : l'analyse tourne à chaque image affichée, sur une image réduite au huitième (environ 40 000 pixels pour un
+écran de 2340×1080). Il n'a pas encore été mesuré ; l'estimation est inférieure à 0,3 ms par image. Pendant un essai,
+les périodes « avec remède » peuvent être un peu plus lentes. Seules les images passées au système par une barrière
+`PRESENT_SRC` sont analysées : c'est le cas d'Eden ; une application qui présente autrement n'est pas mesurée.
+
+**Pas encore testé sur un vrai Xclipse.** Les shaders passent la validation de Mesa (`tests/test_vigie.c`), mais leur
+compilation pour le GPU et leur comportement n'ont pas été vérifiés sur le téléphone. Si un jeu plante ou s'affiche mal
+avec Vigie actif, revenir à `off` : désactivé, Vigie n'enregistre rien et ne change rien.
 
 ## 1. Mesurer d'abord : qui limite les FPS ?
 
@@ -343,6 +410,7 @@ que les autres leviers sont déjà utilisés, ou hors de portée d'un pilote Vul
 | Shading adaptatif | — | `debug.radv_xclipse_vrs` auto / 2x1 / 2x2, désactivé par défaut (section 0 ter) |
 | VRS contenu | — | `debug.radv_xclipse_vrs` content / content-auto, désactivé par défaut (section 0 quater) |
 | Positions invariantes | — | `debug.radv_xclipse_invpos`, actif (section 0 quinquies, v9) |
+| Mesure du clignotement | — | `debug.radv_xclipse_vigie` log / auto, désactivé par défaut (section 0 sexies, v9) |
 
 La compilation seule réduit le coût CPU du pilote (enregistrement des commandes, compilation
 des shaders par ACO, donc un peu moins de saccades) : quelques pourcents du temps passé dans le
@@ -390,4 +458,8 @@ Settings › GPU driver › Install, fichier zip). En cas de problème, effacer 
 
 `./build-nova.sh <android-ndk> [checkout radv-xclipse]` (NDK r28+, meson ≥ 1.4, ninja, mako,
 glslangValidator). Le script récupère radv-xclipse v1.9.0, applique `patches/` et écrit le zip
-dans `dist/`.
+dans `dist/`. La v9 a été compilée ainsi avec le NDK r28c et glslang 16.6.
+
+`tests/test_vigie.c` construit les sept shaders de Vigie et les fait passer par le validateur de Mesa. Il se compile
+contre une construction de Mesa pour le PC (debug), en incluant `meta/radv_meta_xclipse_vigie.c` ; la marche à suivre
+est en tête du fichier.

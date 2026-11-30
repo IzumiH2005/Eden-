@@ -1,0 +1,1870 @@
+From 621a84b186f9ffa5a21dd259e44e11075df14b5d Mon Sep 17 00:00:00 2001
+From: nova <nova@localhost>
+Date: Mon, 30 Nov 2026 13:20:36 +0000
+Subject: [PATCH] radv/xclipse: Vigie, flicker measured on the presented image
+ and driver-side remedies
+
+At the application's barrier that hands a swapchain image to the
+presentation engine (newLayout PRESENT_SRC), seven compute shaders
+compare the image, at 1/8 resolution, with the two kept before it:
+global shift (1/4, 1/2, 1/1), 4x4 block vectors, range violation
+against both neighbours, and per 8x8 tile peak and bright / dark
+masses (tools/gpu-algos/vigieport.py in EdEn.claude is the exact
+reference: 59 of 60 injected glitches found). The host reads the tiles
+back a few presents later, never waiting, and computes one flicker
+energy per frame.
+
+debug.radv_xclipse_vigie=log writes the energy every 10 s. =auto also
+searches a remedy when the 2 s mean goes above 0.10: periods with and
+without it alternate (blocks of 8 presents, A B B A, 2 dropped after
+each switch), a one-sided signed-rank test looks every 10 quads up to
+120; all remedies together, then each alone by rising cost, a remedy
+kept only once a second test confirms it. The result and the property
+line to apply it from launch go to the log (tag radv-xclipse-vigie).
+Remedies, none of which changes a correct rendering: r1 full barriers,
+r2 full barrier around renderings and before dispatches, r3 caches
+written back and invalidated at the end of each command buffer, r4 no
+fast clears, r5 no primitive binning. debug.radv_xclipse_vigie_fix
+applies some from launch (e.g. r4,r5).
+
+Off by default: nothing is recorded and nothing changes unless one of
+the two properties is set.
+---
+ src/amd/vulkan/meson.build                    |   3 +
+ src/amd/vulkan/meta/radv_meta.h               |   1 +
+ src/amd/vulkan/meta/radv_meta_clear.c         |   6 +
+ src/amd/vulkan/meta/radv_meta_xclipse_vigie.c | 912 ++++++++++++++++++
+ src/amd/vulkan/radv_android.c                 |   1 +
+ src/amd/vulkan/radv_cmd_buffer.c              |  49 +
+ src/amd/vulkan/radv_device.c                  |   5 +
+ src/amd/vulkan/radv_device.h                  |   2 +
+ src/amd/vulkan/radv_xclipse_vigie.c           | 517 ++++++++++
+ src/amd/vulkan/radv_xclipse_vigie.h           | 145 +++
+ 10 files changed, 1641 insertions(+)
+ create mode 100644 src/amd/vulkan/meta/radv_meta_xclipse_vigie.c
+ create mode 100644 src/amd/vulkan/radv_xclipse_vigie.c
+ create mode 100644 src/amd/vulkan/radv_xclipse_vigie.h
+
+diff --git a/src/amd/vulkan/meson.build b/src/amd/vulkan/meson.build
+index 620df0f..8d4d21f 100644
+--- a/src/amd/vulkan/meson.build
++++ b/src/amd/vulkan/meson.build
+@@ -86,6 +86,7 @@ libradv_files = files(
+   'meta/radv_meta_copy_indirect_fs.c',
+   'meta/radv_meta_copy_vrs_htile.c',
+   'meta/radv_meta_xclipse_cvrs.c',
++  'meta/radv_meta_xclipse_vigie.c',
+   'meta/radv_meta_dcc_retile.c',
+   'meta/radv_meta_decompress.c',
+   'meta/radv_meta_etc_decode.c',
+@@ -204,6 +205,8 @@ libradv_files = files(
+   'radv_xclipse_prof.h',
+   'radv_xclipse_vrs.c',
+   'radv_xclipse_vrs.h',
++  'radv_xclipse_vigie.c',
++  'radv_xclipse_vigie.h',
+   'radv_queue.h',
+   'radv_radeon_winsys.h',
+   'radv_sampler.c',
+diff --git a/src/amd/vulkan/meta/radv_meta.h b/src/amd/vulkan/meta/radv_meta.h
+index 094d2aa..c1781df 100644
+--- a/src/amd/vulkan/meta/radv_meta.h
++++ b/src/amd/vulkan/meta/radv_meta.h
+@@ -130,6 +130,7 @@ enum radv_meta_object_key_type {
+    RADV_META_OBJECT_KEY_QUERY_MESH_PRIMS_GEN,
+    RADV_META_OBJECT_KEY_XCLIPSE_MESH_TASKS_CS,
+    RADV_META_OBJECT_KEY_XCLIPSE_CVRS_ANALYZE,
++   RADV_META_OBJECT_KEY_XCLIPSE_VIGIE,
+    RADV_META_OBJECT_KEY_BVH_COPY,
+    RADV_META_OBJECT_KEY_BVH_COPY_BLAS_ADDRS,
+    RADV_META_OBJECT_KEY_BVH_ENCODE,
+diff --git a/src/amd/vulkan/meta/radv_meta_clear.c b/src/amd/vulkan/meta/radv_meta_clear.c
+index 2c5bdde..df93e3e 100644
+--- a/src/amd/vulkan/meta/radv_meta_clear.c
++++ b/src/amd/vulkan/meta/radv_meta_clear.c
+@@ -732,6 +732,9 @@ radv_can_fast_clear_depth(struct radv_cmd_buffer *cmd_buffer, const struct radv_
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+ 
++   if (radv_xclipse_vigie_remedy(device) & RADV_XCLIPSE_VIGIE_R4)
++      return false; /* Vigie remedy r4: no fast clears */
++
+    if (pdev->drirc.performance.image_meta_path == RADV_IMAGE_META_PATH_FRAGMENT ||
+        pdev->drirc.performance.image_meta_path == RADV_IMAGE_META_PATH_COMPUTE)
+       return false;
+@@ -1408,6 +1411,9 @@ radv_can_fast_clear_color(struct radv_cmd_buffer *cmd_buffer, const struct radv_
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+    uint32_t clear_color[2];
+ 
++   if (radv_xclipse_vigie_remedy(device) & RADV_XCLIPSE_VIGIE_R4)
++      return false; /* Vigie remedy r4: no fast clears */
++
+    if (pdev->drirc.performance.image_meta_path == RADV_IMAGE_META_PATH_FRAGMENT ||
+        pdev->drirc.performance.image_meta_path == RADV_IMAGE_META_PATH_COMPUTE)
+       return false;
+diff --git a/src/amd/vulkan/meta/radv_meta_xclipse_vigie.c b/src/amd/vulkan/meta/radv_meta_xclipse_vigie.c
+new file mode 100644
+index 0000000..beac162
+--- /dev/null
++++ b/src/amd/vulkan/meta/radv_meta_xclipse_vigie.c
+@@ -0,0 +1,912 @@
++/*
++ * Copyright © 2026 Nova contributors
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Vigie, the flicker detector, on the GPU (see radv_xclipse_vigie.h for the design).
++ *
++ * Every stage is a compute shader that reads and writes one driver buffer by address. The exact
++ * computation, with the same constants, is tools/gpu-algos/vigieport.py in the EdEn.claude
++ * repository; it was checked there against the reference detector (59 of 60 injected glitches
++ * found). Low-resolution images are 8x8 box means of the presented image.
++ *
++ *   S1  box mean of the presented image into the staging layer (rgb, luma); largest |luma change|
++ *       against the newest kept layer (duplicate test)
++ *   S1b luma at 1/2 and 1/4 of the staging layer
++ *   S2  (one invocation) a duplicate leaves the history alone; otherwise the staging layer becomes
++ *       the newest one, a frame number is given, and once three layers are kept the tile slot of
++ *       the frame before the newest is cleared
++ *   S3  (one workgroup) global shift of the newest layer against the previous one, 1/4 (+-4) then
++ *       1/2 and 1/1 (+-1), by mean absolute luma difference over the overlap + 1e-4 |g|
++ *   S4  3x3 min / max of the newest layer
++ *   S5  per 4x4 block of B (the layer before the newest), the vector to A (before B) around g(B) and
++ *       to C (the newest) around -g(C), +-3, by block sum of |luma difference| + 1e-3 |v - centre|
++ *   S6  per pixel of B: range violation against A and C through the 9 neighbouring block vectors,
++ *       margin, per 8x8 tile peak (atomic max) and bright / dark mass (atomic add, x4096)
++ */
++
++#include "nir/radv_meta_nir.h"
++#include "nir_builder.h"
++#include "radv_buffer.h"
++#include "radv_cs.h"
++#include "radv_meta.h"
++#include "radv_xclipse_vigie.h"
++#include "util/u_atomic.h"
++#include "vk_format.h"
++#include "vk_shader_module.h"
++
++enum vigie_stage {
++   VIGIE_S1 = 0,
++   VIGIE_S1B,
++   VIGIE_S2,
++   VIGIE_S3,
++   VIGIE_S4,
++   VIGIE_S5,
++   VIGIE_S6,
++   VIGIE_NUM_STAGES,
++};
++
++/* Push constants (16 dwords), the same for every stage. */
++enum {
++   PC_DEV_LO = 0,
++   PC_DEV_HI,
++   PC_HOST_LO,
++   PC_HOST_HI,
++   PC_W,
++   PC_H,
++   PC_SRC_W,
++   PC_SRC_H,
++   PC_PRESENT,
++   PC_LO_OFF,
++   PC_HI_OFF,
++   PC_L2_OFF,
++   PC_L4_OFF,
++   PC_VA_OFF,
++   PC_VC_OFF,
++   PC_SLOT_BYTES,
++};
++
++struct vigie_b {
++   nir_builder b;
++   nir_def *pc[16];
++   nir_def *dev, *host;
++   nir_def *w, *h;
++};
++
++static void
++vigie_begin(struct vigie_b *v, const char *name, unsigned wx, unsigned wy)
++{
++   v->b = radv_meta_nir_init_shader(MESA_SHADER_COMPUTE, "xclipse_vigie_%s", name);
++   v->b.shader->info.workgroup_size[0] = wx;
++   v->b.shader->info.workgroup_size[1] = wy;
++   v->b.shader->info.workgroup_size[2] = 1;
++   nir_builder *b = &v->b;
++   for (unsigned i = 0; i < 4; i++) {
++      nir_def *q = nir_load_push_constant(b, 4, 32, nir_imm_int(b, i * 16), .base = 0, .range = 64);
++      for (unsigned c = 0; c < 4; c++)
++         v->pc[i * 4 + c] = nir_channel(b, q, c);
++   }
++   v->dev = nir_pack_64_2x32_split(b, v->pc[PC_DEV_LO], v->pc[PC_DEV_HI]);
++   v->host = nir_pack_64_2x32_split(b, v->pc[PC_HOST_LO], v->pc[PC_HOST_HI]);
++   v->w = v->pc[PC_W];
++   v->h = v->pc[PC_H];
++}
++
++/* base + byte offset (32-bit) */
++static nir_def *
++va(nir_builder *b, nir_def *base, nir_def *off)
++{
++   return nir_iadd(b, base, nir_u2u64(b, off));
++}
++
++static nir_def *
++ld(nir_builder *b, nir_def *base, nir_def *off, unsigned comps)
++{
++   return nir_load_global(b, comps, 32, va(b, base, off), .align_mul = 4);
++}
++
++static void
++st(nir_builder *b, nir_def *base, nir_def *off, nir_def *val)
++{
++   nir_store_global(b, val, va(b, base, off), .align_mul = 4);
++}
++
++/* Control words (host buffer, uint32 index). */
++enum {
++   CTL_NEWEST = 0,
++   CTL_COUNT = 1,
++   CTL_DUPMAX = 2,
++   CTL_ISNEW = 3,
++   CTL_SERIAL = 4,
++   CTL_G = 8,      /* 8 words: per layer (gy, gx) */
++   CTL_PRESENT = 16, /* 4 words: present index per layer */
++};
++
++static nir_def *
++ctl(struct vigie_b *v, unsigned word)
++{
++   return ld(&v->b, v->host, nir_imm_int(&v->b, word * 4), 1);
++}
++
++static nir_def *
++ctl_at(struct vigie_b *v, nir_def *word)
++{
++   return ld(&v->b, v->host, nir_imul_imm(&v->b, word, 4), 1);
++}
++
++static nir_def *
++layer_off(nir_builder *b, nir_def *layer, nir_def *w, nir_def *h, unsigned elem_bytes)
++{
++   return nir_imul(b, nir_imul(b, layer, nir_imul(b, w, h)), nir_imm_int(b, elem_bytes));
++}
++
++/* Byte offset of element (x, y) of a layer of a W x H array of elem_bytes elements. */
++static nir_def *
++elem_off(nir_builder *b, nir_def *base_off, nir_def *layer, nir_def *x, nir_def *y, nir_def *w, nir_def *h,
++         unsigned elem_bytes)
++{
++   nir_def *idx = nir_iadd(b, nir_imul(b, y, w), x);
++   return nir_iadd(b, nir_iadd(b, base_off, layer_off(b, layer, w, h, elem_bytes)), nir_imul_imm(b, idx, elem_bytes));
++}
++
++static nir_def *
++clampi(nir_builder *b, nir_def *x, nir_def *n)
++{
++   return nir_imin(b, nir_imax(b, x, nir_imm_int(b, 0)), nir_iadd_imm(b, n, -1));
++}
++
++static nir_def *
++fabs3sum(nir_builder *b, nir_def *v)
++{
++   nir_def *a = nir_fabs(b, v);
++   return nir_fadd(b, nir_fadd(b, nir_channel(b, a, 0), nir_channel(b, a, 1)), nir_channel(b, a, 2));
++}
++
++/* ---- S1: box mean of the presented image ------------------------------------------------------ */
++static nir_shader *
++build_s1(void)
++{
++   struct vigie_b v;
++   vigie_begin(&v, "s1", 8, 8);
++   nir_builder *b = &v.b;
++
++   const struct glsl_type *src_type = glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT);
++   nir_variable *src = nir_variable_create(b->shader, nir_var_uniform, src_type, "vigie_src");
++   src->data.descriptor_set = 0;
++   src->data.binding = 0;
++
++   nir_def *id = radv_meta_nir_get_global_ids(b, 2);
++   nir_def *x = nir_channel(b, id, 0), *y = nir_channel(b, id, 1);
++   nir_push_if(b, nir_iand(b, nir_ult(b, x, v.w), nir_ult(b, y, v.h)));
++   {
++      nir_def *sw1 = nir_iadd_imm(b, v.pc[PC_SRC_W], -1), *sh1 = nir_iadd_imm(b, v.pc[PC_SRC_H], -1);
++      nir_def *acc = nir_imm_vec3(b, 0, 0, 0);
++      for (unsigned j = 0; j < 8; j++) {
++         nir_def *sy = nir_umin(b, nir_iadd_imm(b, nir_imul_imm(b, y, 8), j), sh1);
++         for (unsigned i = 0; i < 8; i++) {
++            nir_def *sx = nir_umin(b, nir_iadd_imm(b, nir_imul_imm(b, x, 8), i), sw1);
++            nir_def *t = nir_txf(b, nir_vec2(b, sx, sy), .texture_deref = nir_build_deref_var(b, src));
++            acc = nir_fadd(b, acc, nir_fsat(b, nir_channels(b, t, 0x7)));
++         }
++      }
++      nir_def *rgb = nir_fmul_imm(b, acc, 1.0f / 64.0f);
++      nir_def *luma = nir_fdot3(b, rgb, nir_imm_vec3(b, 0.2126f, 0.7152f, 0.0722f));
++
++      nir_def *newest = ctl(&v, CTL_NEWEST);
++      nir_def *staging = nir_iand_imm(b, nir_iadd_imm(b, newest, 1), 3);
++      nir_def *zero = nir_imm_int(b, 0);
++      st(b, v.dev, elem_off(b, zero, staging, x, y, v.w, v.h, 16),
++         nir_vec4(b, nir_channel(b, rgb, 0), nir_channel(b, rgb, 1), nir_channel(b, rgb, 2), luma));
++
++      nir_push_if(b, nir_ine_imm(b, ctl(&v, CTL_COUNT), 0));
++      {
++         nir_def *old = ld(b, v.dev, nir_iadd_imm(b, elem_off(b, zero, newest, x, y, v.w, v.h, 16), 12), 1);
++         nir_def *d = nir_fabs(b, nir_fsub(b, luma, old));
++         nir_global_atomic(b, 32, va(b, v.host, nir_imm_int(b, CTL_DUPMAX * 4)), d, .atomic_op = nir_atomic_op_umax);
++      }
++      nir_pop_if(b, NULL);
++   }
++   nir_pop_if(b, NULL);
++   return b->shader;
++}
++
++/* ---- S1b: luma at 1/2 and 1/4 ------------------------------------------------------------------ */
++static nir_shader *
++build_s1b(void)
++{
++   struct vigie_b v;
++   vigie_begin(&v, "s1b", 8, 8);
++   nir_builder *b = &v.b;
++
++   nir_def *w2 = nir_ushr_imm(b, v.w, 1), *h2 = nir_ushr_imm(b, v.h, 1);
++   nir_def *w4 = nir_ushr_imm(b, w2, 1), *h4 = nir_ushr_imm(b, h2, 1);
++   nir_def *id = radv_meta_nir_get_global_ids(b, 2);
++   nir_def *x = nir_channel(b, id, 0), *y = nir_channel(b, id, 1);
++   nir_def *staging = nir_iand_imm(b, nir_iadd_imm(b, ctl(&v, CTL_NEWEST), 1), 3);
++   nir_def *zero = nir_imm_int(b, 0);
++
++   nir_push_if(b, nir_iand(b, nir_ult(b, x, w2), nir_ult(b, y, h2)));
++   {
++      nir_def *s = nir_imm_float(b, 0);
++      for (unsigned j = 0; j < 2; j++)
++         for (unsigned i = 0; i < 2; i++) {
++            nir_def *px = nir_iadd_imm(b, nir_imul_imm(b, x, 2), i), *py = nir_iadd_imm(b, nir_imul_imm(b, y, 2), j);
++            s = nir_fadd(b, s, ld(b, v.dev, nir_iadd_imm(b, elem_off(b, zero, staging, px, py, v.w, v.h, 16), 12), 1));
++         }
++      st(b, v.dev, elem_off(b, v.pc[PC_L2_OFF], staging, x, y, w2, h2, 4), nir_fmul_imm(b, s, 0.25f));
++   }
++   nir_pop_if(b, NULL);
++
++   nir_push_if(b, nir_iand(b, nir_ult(b, x, w4), nir_ult(b, y, h4)));
++   {
++      /* mean of the four 1/2 means = mean of the 16 pixels, computed from the pixels here because
++       * the 1/2 values of other invocations are not written yet */
++      nir_def *s = nir_imm_float(b, 0);
++      for (unsigned j = 0; j < 4; j++)
++         for (unsigned i = 0; i < 4; i++) {
++            nir_def *px = nir_iadd_imm(b, nir_imul_imm(b, x, 4), i), *py = nir_iadd_imm(b, nir_imul_imm(b, y, 4), j);
++            s = nir_fadd(b, s, ld(b, v.dev, nir_iadd_imm(b, elem_off(b, zero, staging, px, py, v.w, v.h, 16), 12), 1));
++         }
++      st(b, v.dev, elem_off(b, v.pc[PC_L4_OFF], staging, x, y, w4, h4, 4), nir_fmul_imm(b, s, 1.0f / 16.0f));
++   }
++   nir_pop_if(b, NULL);
++   return b->shader;
++}
++
++/* ---- S2: commit -------------------------------------------------------------------------------- */
++static nir_shader *
++build_s2(void)
++{
++   struct vigie_b v;
++   vigie_begin(&v, "s2", 1, 1);
++   nir_builder *b = &v.b;
++
++   nir_def *count = ctl(&v, CTL_COUNT);
++   nir_def *dup = ctl(&v, CTL_DUPMAX);
++   nir_def *commit = nir_ior(b, nir_ieq_imm(b, count, 0), nir_fge_imm(b, dup, RADV_XCLIPSE_VIGIE_DUP));
++   nir_def *isnew_addr = va(b, v.host, nir_imm_int(b, CTL_ISNEW * 4));
++
++   nir_push_if(b, commit);
++   {
++      nir_def *newest = nir_iand_imm(b, nir_iadd_imm(b, ctl(&v, CTL_NEWEST), 1), 3);
++      nir_def *ncount = nir_umin(b, nir_iadd_imm(b, count, 1), nir_imm_int(b, 3));
++      nir_def *serial = nir_iadd_imm(b, ctl(&v, CTL_SERIAL), 1);
++      st(b, v.host, nir_imm_int(b, CTL_NEWEST * 4), newest);
++      st(b, v.host, nir_imm_int(b, CTL_COUNT * 4), ncount);
++      st(b, v.host, nir_imm_int(b, CTL_SERIAL * 4), serial);
++      nir_store_global(b, nir_imm_int(b, 1), isnew_addr, .align_mul = 4);
++      st(b, v.host, nir_imul_imm(b, nir_iadd_imm(b, newest, CTL_PRESENT), 4), v.pc[PC_PRESENT]);
++      /* the first kept layer has no shift */
++      nir_push_if(b, nir_ieq_imm(b, count, 0));
++      {
++         st(b, v.host, nir_imul_imm(b, nir_iadd_imm(b, nir_imul_imm(b, newest, 2), CTL_G), 4), nir_imm_ivec2(b, 0, 0));
++      }
++      nir_pop_if(b, NULL);
++
++      nir_push_if(b, nir_ieq_imm(b, ncount, 3));
++      {
++         /* tile slot of this frame's B */
++         nir_def *tw = nir_ushr_imm(b, nir_iadd_imm(b, v.w, 7), 3), *th = nir_ushr_imm(b, nir_iadd_imm(b, v.h, 7), 3);
++         nir_def *words = nir_imul_imm(b, nir_imul(b, tw, th), 3);
++         nir_def *base = nir_iadd(b, nir_imm_int(b, RADV_XCLIPSE_VIGIE_CTL_BYTES),
++                                  nir_imul(b, nir_iand_imm(b, serial, RADV_XCLIPSE_VIGIE_RING - 1),
++                                           v.pc[PC_SLOT_BYTES]));
++         nir_def *bslot = nir_iand_imm(b, nir_iadd_imm(b, newest, 3), 3);
++         st(b, v.host, base, nir_vec4(b, serial, ctl_at(&v, nir_iadd_imm(b, bslot, CTL_PRESENT)), nir_imm_int(b, 0),
++                                      nir_imm_int(b, 0)));
++         nir_variable *i = nir_local_variable_create(b->impl, glsl_uint_type(), "i");
++         nir_store_var(b, i, nir_imm_int(b, 0), 1);
++         nir_loop *loop = nir_push_loop(b);
++         {
++            nir_def *iv = nir_load_var(b, i);
++            nir_break_if(b, nir_uge(b, iv, words));
++            st(b, v.host, nir_iadd(b, base, nir_imul_imm(b, nir_iadd_imm(b, iv, 4), 4)), nir_imm_int(b, 0));
++            nir_store_var(b, i, nir_iadd_imm(b, iv, 1), 1);
++         }
++         nir_pop_loop(b, loop);
++      }
++      nir_pop_if(b, NULL);
++   }
++   nir_push_else(b, NULL);
++   {
++      nir_store_global(b, nir_imm_int(b, 0), isnew_addr, .align_mul = 4);
++   }
++   nir_pop_if(b, NULL);
++   st(b, v.host, nir_imm_int(b, CTL_DUPMAX * 4), nir_imm_int(b, 0));
++   return b->shader;
++}
++
++/* ---- S3: global shift --------------------------------------------------------------------------- */
++#define S3_LANES 256
++
++/* One level of the coarse-to-fine search: the shift (gy, gx) within +-r of (cy, cx) minimising the
++ * mean |b(x) - a(x - g)| over the overlap + 1e-4 (|gy| + |gx|). a and b are W x H float arrays at
++ * byte offsets a_off and b_off with elements elem_bytes apart (the value at byte 0 of each, or at
++ * byte 12 for the luma of the rgb+luma layers, through val_off). Returns (gy, gx), uniform. */
++static nir_def *
++s3_level(nir_builder *b, nir_def *dev, nir_def *a_off, nir_def *b_off, nir_def *w, nir_def *h, unsigned elem_bytes,
++         unsigned val_off, nir_def *cy, nir_def *cx, int r)
++{
++   const unsigned side = 2 * r + 1;
++   nir_def *lane = nir_load_local_invocation_index(b);
++   nir_def *n = nir_imul(b, w, h);
++   nir_def *half_w = nir_ushr_imm(b, w, 1), *half_h = nir_ushr_imm(b, h, 1);
++
++   nir_variable *best = nir_local_variable_create(b->impl, glsl_float_type(), "best");
++   nir_variable *bgy = nir_local_variable_create(b->impl, glsl_int_type(), "bgy");
++   nir_variable *bgx = nir_local_variable_create(b->impl, glsl_int_type(), "bgx");
++   nir_store_var(b, best, nir_imm_float(b, 1e30f), 1);
++   nir_store_var(b, bgy, cy, 1);
++   nir_store_var(b, bgx, cx, 1);
++
++   nir_variable *c = nir_local_variable_create(b->impl, glsl_uint_type(), "c");
++   nir_store_var(b, c, nir_imm_int(b, 0), 1);
++   nir_loop *cl = nir_push_loop(b);
++   {
++      nir_def *cv = nir_load_var(b, c);
++      nir_break_if(b, nir_uge_imm(b, cv, side * side));
++      nir_def *gy = nir_iadd(b, cy, nir_iadd_imm(b, nir_udiv_imm(b, cv, side), -r));
++      nir_def *gx = nir_iadd(b, cx, nir_iadd_imm(b, nir_umod_imm(b, cv, side), -r));
++
++      /* this lane's partial sum over pixels lane, lane + 256, ... */
++      nir_variable *sum = nir_local_variable_create(b->impl, glsl_float_type(), "sum");
++      nir_variable *i = nir_local_variable_create(b->impl, glsl_uint_type(), "i");
++      nir_store_var(b, sum, nir_imm_float(b, 0), 1);
++      nir_store_var(b, i, lane, 1);
++      nir_loop *pl = nir_push_loop(b);
++      {
++         nir_def *iv = nir_load_var(b, i);
++         nir_break_if(b, nir_uge(b, iv, n));
++         nir_def *x = nir_umod(b, iv, w), *y = nir_udiv(b, iv, w);
++         nir_def *ax = nir_isub(b, x, gx), *ay = nir_isub(b, y, gy);
++         nir_def *inside = nir_iand(b, nir_iand(b, nir_ige_imm(b, ax, 0), nir_ilt(b, ax, w)),
++                                    nir_iand(b, nir_ige_imm(b, ay, 0), nir_ilt(b, ay, h)));
++         nir_push_if(b, inside);
++         {
++            nir_def *bv = ld(b, dev, nir_iadd_imm(b, nir_iadd(b, b_off, nir_imul_imm(b, iv, elem_bytes)), val_off), 1);
++            nir_def *ai = nir_iadd(b, nir_imul(b, ay, w), ax);
++            nir_def *av = ld(b, dev, nir_iadd_imm(b, nir_iadd(b, a_off, nir_imul_imm(b, ai, elem_bytes)), val_off), 1);
++            nir_store_var(b, sum, nir_fadd(b, nir_load_var(b, sum), nir_fabs(b, nir_fsub(b, bv, av))), 1);
++         }
++         nir_pop_if(b, NULL);
++         nir_store_var(b, i, nir_iadd_imm(b, iv, S3_LANES), 1);
++      }
++      nir_pop_loop(b, pl);
++
++      nir_store_shared(b, nir_load_var(b, sum), nir_imul_imm(b, lane, 4), .base = 0, .align_mul = 4);
++      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
++                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
++      nir_push_if(b, nir_ieq_imm(b, lane, 0));
++      {
++         nir_variable *k = nir_local_variable_create(b->impl, glsl_uint_type(), "k");
++         nir_variable *acc = nir_local_variable_create(b->impl, glsl_float_type(), "acc");
++         nir_store_var(b, k, nir_imm_int(b, 0), 1);
++         nir_store_var(b, acc, nir_imm_float(b, 0), 1);
++         nir_loop *kl = nir_push_loop(b);
++         {
++            nir_def *kv = nir_load_var(b, k);
++            nir_break_if(b, nir_uge_imm(b, kv, S3_LANES));
++            nir_def *s = nir_load_shared(b, 1, 32, nir_imul_imm(b, kv, 4), .base = 0, .align_mul = 4);
++            nir_store_var(b, acc, nir_fadd(b, nir_load_var(b, acc), s), 1);
++            nir_store_var(b, k, nir_iadd_imm(b, kv, 1), 1);
++         }
++         nir_pop_loop(b, kl);
++
++         nir_def *agy = nir_iabs(b, gy), *agx = nir_iabs(b, gx);
++         nir_def *cnt = nir_imul(b, nir_isub(b, h, agy), nir_isub(b, w, agx));
++         nir_def *cost = nir_fadd(b, nir_fdiv(b, nir_load_var(b, acc), nir_u2f32(b, nir_imax(b, cnt, nir_imm_int(b, 1)))),
++                                  nir_fmul_imm(b, nir_i2f32(b, nir_iadd(b, agy, agx)), 1e-4f));
++         nir_def *bad = nir_ior(b, nir_ige(b, agy, half_h), nir_ige(b, agx, half_w));
++         cost = nir_bcsel(b, bad, nir_imm_float(b, 1e9f), cost);
++         nir_def *better = nir_flt(b, cost, nir_load_var(b, best));
++         nir_store_var(b, best, nir_bcsel(b, better, cost, nir_load_var(b, best)), 1);
++         nir_store_var(b, bgy, nir_bcsel(b, better, gy, nir_load_var(b, bgy)), 1);
++         nir_store_var(b, bgx, nir_bcsel(b, better, gx, nir_load_var(b, bgx)), 1);
++      }
++      nir_pop_if(b, NULL);
++      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
++                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
++      nir_store_var(b, c, nir_iadd_imm(b, cv, 1), 1);
++   }
++   nir_pop_loop(b, cl);
++
++   /* broadcast lane 0's result */
++   nir_push_if(b, nir_ieq_imm(b, lane, 0));
++   {
++      nir_store_shared(b, nir_vec2(b, nir_load_var(b, bgy), nir_load_var(b, bgx)), nir_imm_int(b, S3_LANES * 4),
++                       .base = 0, .align_mul = 8);
++   }
++   nir_pop_if(b, NULL);
++   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
++               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
++   nir_def *g = nir_load_shared(b, 2, 32, nir_imm_int(b, S3_LANES * 4), .base = 0, .align_mul = 8);
++   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
++               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
++   return g;
++}
++
++static nir_shader *
++build_s3(void)
++{
++   struct vigie_b v;
++   vigie_begin(&v, "s3", S3_LANES, 1);
++   nir_builder *b = &v.b;
++   b->shader->info.shared_size = S3_LANES * 4 + 16;
++
++   nir_def *run = nir_iand(b, nir_ine_imm(b, ctl(&v, CTL_ISNEW), 0), nir_uge_imm(b, ctl(&v, CTL_COUNT), 2));
++   nir_push_if(b, run);
++   {
++      nir_def *newest = ctl(&v, CTL_NEWEST);
++      nir_def *prev = nir_iand_imm(b, nir_iadd_imm(b, newest, 3), 3);
++      nir_def *w2 = nir_ushr_imm(b, v.w, 1), *h2 = nir_ushr_imm(b, v.h, 1);
++      nir_def *w4 = nir_ushr_imm(b, w2, 1), *h4 = nir_ushr_imm(b, h2, 1);
++      nir_def *zero = nir_imm_int(b, 0);
++
++      nir_def *a4 = nir_iadd(b, v.pc[PC_L4_OFF], layer_off(b, prev, w4, h4, 4));
++      nir_def *b4 = nir_iadd(b, v.pc[PC_L4_OFF], layer_off(b, newest, w4, h4, 4));
++      nir_def *g = s3_level(b, v.dev, a4, b4, w4, h4, 4, 0, zero, zero, 4);
++
++      nir_def *a2 = nir_iadd(b, v.pc[PC_L2_OFF], layer_off(b, prev, w2, h2, 4));
++      nir_def *b2 = nir_iadd(b, v.pc[PC_L2_OFF], layer_off(b, newest, w2, h2, 4));
++      g = s3_level(b, v.dev, a2, b2, w2, h2, 4, 0, nir_imul_imm(b, nir_channel(b, g, 0), 2),
++                   nir_imul_imm(b, nir_channel(b, g, 1), 2), 1);
++
++      nir_def *a1 = layer_off(b, prev, v.w, v.h, 16);
++      nir_def *b1 = layer_off(b, newest, v.w, v.h, 16);
++      g = s3_level(b, v.dev, a1, b1, v.w, v.h, 16, 12, nir_imul_imm(b, nir_channel(b, g, 0), 2),
++                   nir_imul_imm(b, nir_channel(b, g, 1), 2), 1);
++
++      nir_push_if(b, nir_ieq_imm(b, nir_load_local_invocation_index(b), 0));
++      {
++         st(b, v.host, nir_imul_imm(b, nir_iadd_imm(b, nir_imul_imm(b, newest, 2), CTL_G), 4), g);
++      }
++      nir_pop_if(b, NULL);
++   }
++   nir_pop_if(b, NULL);
++   return b->shader;
++}
++
++/* ---- S4: 3x3 min / max of the newest layer ------------------------------------------------------ */
++static nir_shader *
++build_s4(void)
++{
++   struct vigie_b v;
++   vigie_begin(&v, "s4", 8, 8);
++   nir_builder *b = &v.b;
++
++   nir_def *id = radv_meta_nir_get_global_ids(b, 2);
++   nir_def *x = nir_channel(b, id, 0), *y = nir_channel(b, id, 1);
++   nir_def *run = nir_iand(b, nir_ine_imm(b, ctl(&v, CTL_ISNEW), 0),
++                           nir_iand(b, nir_ult(b, x, v.w), nir_ult(b, y, v.h)));
++   nir_push_if(b, run);
++   {
++      nir_def *newest = ctl(&v, CTL_NEWEST);
++      nir_def *zero = nir_imm_int(b, 0);
++      nir_def *lo = NULL, *hi = NULL;
++      for (int dy = -1; dy <= 1; dy++)
++         for (int dx = -1; dx <= 1; dx++) {
++            nir_def *px = clampi(b, nir_iadd_imm(b, x, dx), v.w), *py = clampi(b, nir_iadd_imm(b, y, dy), v.h);
++            nir_def *p = ld(b, v.dev, elem_off(b, zero, newest, px, py, v.w, v.h, 16), 3);
++            lo = lo ? nir_fmin(b, lo, p) : p;
++            hi = hi ? nir_fmax(b, hi, p) : p;
++         }
++      nir_def *z = nir_imm_float(b, 0);
++      st(b, v.dev, elem_off(b, v.pc[PC_LO_OFF], newest, x, y, v.w, v.h, 16),
++         nir_vec4(b, nir_channel(b, lo, 0), nir_channel(b, lo, 1), nir_channel(b, lo, 2), z));
++      st(b, v.dev, elem_off(b, v.pc[PC_HI_OFF], newest, x, y, v.w, v.h, 16),
++         nir_vec4(b, nir_channel(b, hi, 0), nir_channel(b, hi, 1), nir_channel(b, hi, 2), z));
++   }
++   nir_pop_if(b, NULL);
++   return b->shader;
++}
++
++/* ---- S5: block vectors ------------------------------------------------------------------------- */
++#define VIGIE_BS 4
++#define VIGIE_R  3
++
++/* Vector of block (bx, by) of B towards layer X, within +-R of the centre (cy, cx). */
++static nir_def *
++s5_side(nir_builder *b, nir_def *dev, nir_def *w, nir_def *h, nir_def *bl[VIGIE_BS * VIGIE_BS],
++        nir_def *in[VIGIE_BS * VIGIE_BS], nir_def *px[VIGIE_BS], nir_def *py[VIGIE_BS], nir_def *xlayer, nir_def *cy,
++        nir_def *cx)
++{
++   const unsigned side = 2 * VIGIE_R + 1;
++   nir_variable *best = nir_local_variable_create(b->impl, glsl_float_type(), "best");
++   nir_variable *bv = nir_local_variable_create(b->impl, glsl_ivec_type(2), "bv");
++   nir_variable *c = nir_local_variable_create(b->impl, glsl_uint_type(), "c");
++   nir_store_var(b, best, nir_imm_float(b, 1e30f), 1);
++   nir_store_var(b, bv, nir_vec2(b, cy, cx), 0x3);
++   nir_store_var(b, c, nir_imm_int(b, 0), 1);
++   nir_def *zero = nir_imm_int(b, 0);
++
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_def *cv = nir_load_var(b, c);
++      nir_break_if(b, nir_uge_imm(b, cv, side * side));
++      nir_def *dy = nir_iadd_imm(b, nir_udiv_imm(b, cv, side), -VIGIE_R);
++      nir_def *dx = nir_iadd_imm(b, nir_umod_imm(b, cv, side), -VIGIE_R);
++      nir_def *vy = nir_iadd(b, cy, dy), *vx = nir_iadd(b, cx, dx);
++      nir_def *cost = nir_fmul_imm(b, nir_i2f32(b, nir_iadd(b, nir_iabs(b, dy), nir_iabs(b, dx))), 1e-3f);
++      for (unsigned j = 0; j < VIGIE_BS; j++) {
++         nir_def *sy = clampi(b, nir_isub(b, py[j], vy), h);
++         for (unsigned i = 0; i < VIGIE_BS; i++) {
++            nir_def *sx = clampi(b, nir_isub(b, px[i], vx), w);
++            nir_def *a = ld(b, dev, nir_iadd_imm(b, elem_off(b, zero, xlayer, sx, sy, w, h, 16), 12), 1);
++            nir_def *d = nir_fabs(b, nir_fsub(b, bl[j * VIGIE_BS + i], a));
++            cost = nir_fadd(b, cost, nir_bcsel(b, in[j * VIGIE_BS + i], d, nir_imm_float(b, 0)));
++         }
++      }
++      nir_def *better = nir_flt(b, cost, nir_load_var(b, best));
++      nir_store_var(b, best, nir_bcsel(b, better, cost, nir_load_var(b, best)), 1);
++      nir_store_var(b, bv, nir_bcsel(b, better, nir_vec2(b, vy, vx), nir_load_var(b, bv)), 0x3);
++      nir_store_var(b, c, nir_iadd_imm(b, cv, 1), 1);
++   }
++   nir_pop_loop(b, loop);
++   return nir_load_var(b, bv);
++}
++
++static nir_shader *
++build_s5(void)
++{
++   struct vigie_b v;
++   vigie_begin(&v, "s5", 8, 8);
++   nir_builder *b = &v.b;
++
++   nir_def *bw = nir_ushr_imm(b, nir_iadd_imm(b, v.w, VIGIE_BS - 1), 2);
++   nir_def *bh = nir_ushr_imm(b, nir_iadd_imm(b, v.h, VIGIE_BS - 1), 2);
++   nir_def *id = radv_meta_nir_get_global_ids(b, 2);
++   nir_def *bx = nir_channel(b, id, 0), *by = nir_channel(b, id, 1);
++   nir_def *run = nir_iand(b, nir_iand(b, nir_ine_imm(b, ctl(&v, CTL_ISNEW), 0), nir_uge_imm(b, ctl(&v, CTL_COUNT), 3)),
++                           nir_iand(b, nir_ult(b, bx, bw), nir_ult(b, by, bh)));
++   nir_push_if(b, run);
++   {
++      nir_def *c = ctl(&v, CTL_NEWEST);
++      nir_def *bl_layer = nir_iand_imm(b, nir_iadd_imm(b, c, 3), 3);
++      nir_def *a = nir_iand_imm(b, nir_iadd_imm(b, c, 2), 3);
++      nir_def *gb = ctl_at(&v, nir_iadd_imm(b, nir_imul_imm(b, bl_layer, 2), CTL_G));
++      nir_def *gb_x = ctl_at(&v, nir_iadd_imm(b, nir_imul_imm(b, bl_layer, 2), CTL_G + 1));
++      nir_def *gc = ctl_at(&v, nir_iadd_imm(b, nir_imul_imm(b, c, 2), CTL_G));
++      nir_def *gc_x = ctl_at(&v, nir_iadd_imm(b, nir_imul_imm(b, c, 2), CTL_G + 1));
++      nir_def *zero = nir_imm_int(b, 0);
++
++      nir_def *px[VIGIE_BS], *py[VIGIE_BS], *bl[VIGIE_BS * VIGIE_BS], *in[VIGIE_BS * VIGIE_BS];
++      for (unsigned i = 0; i < VIGIE_BS; i++) {
++         px[i] = nir_iadd_imm(b, nir_imul_imm(b, bx, VIGIE_BS), i);
++         py[i] = nir_iadd_imm(b, nir_imul_imm(b, by, VIGIE_BS), i);
++      }
++      for (unsigned j = 0; j < VIGIE_BS; j++)
++         for (unsigned i = 0; i < VIGIE_BS; i++) {
++            in[j * VIGIE_BS + i] = nir_iand(b, nir_ult(b, px[i], v.w), nir_ult(b, py[j], v.h));
++            bl[j * VIGIE_BS + i] = ld(b, v.dev,
++                                      nir_iadd_imm(b, elem_off(b, zero, bl_layer, clampi(b, px[i], v.w),
++                                                               clampi(b, py[j], v.h), v.w, v.h, 16), 12),
++                                      1);
++         }
++
++      nir_def *va_ = s5_side(b, v.dev, v.w, v.h, bl, in, px, py, a, gb, gb_x);
++      nir_def *vc_ = s5_side(b, v.dev, v.w, v.h, bl, in, px, py, c, nir_ineg(b, gc), nir_ineg(b, gc_x));
++
++      nir_def *bidx = nir_imul_imm(b, nir_iadd(b, nir_imul(b, by, bw), bx), 8);
++      st(b, v.dev, nir_iadd(b, v.pc[PC_VA_OFF], bidx), va_);
++      st(b, v.dev, nir_iadd(b, v.pc[PC_VC_OFF], bidx), vc_);
++   }
++   nir_pop_if(b, NULL);
++   return b->shader;
++}
++
++/* ---- S6: margin and tile sums ------------------------------------------------------------------- */
++struct s6_side {
++   nir_def *vi, *lo, *hi;
++};
++
++static struct s6_side
++s6_side(struct vigie_b *v, nir_def *bpix, nir_def *x, nir_def *y, nir_def *bx, nir_def *by, nir_def *bw,
++        nir_def *bh, nir_def *vec_off, nir_def *xlayer)
++{
++   nir_builder *b = &v->b;
++   nir_def *bestd = nir_imm_float(b, 1e30f);
++   nir_def *zero3 = nir_imm_vec3(b, 0, 0, 0);
++   struct s6_side r = {zero3, zero3, zero3};
++   for (int oy = -1; oy <= 1; oy++)
++      for (int ox = -1; ox <= 1; ox++) {
++         nir_def *nbx = clampi(b, nir_iadd_imm(b, bx, ox), bw), *nby = clampi(b, nir_iadd_imm(b, by, oy), bh);
++         nir_def *vb = ld(b, v->dev, nir_iadd(b, vec_off, nir_imul_imm(b, nir_iadd(b, nir_imul(b, nby, bw), nbx), 8)), 2);
++         nir_def *sx = clampi(b, nir_isub(b, x, nir_channel(b, vb, 1)), v->w);
++         nir_def *sy = clampi(b, nir_isub(b, y, nir_channel(b, vb, 0)), v->h);
++         nir_def *l = ld(b, v->dev, elem_off(b, v->pc[PC_LO_OFF], xlayer, sx, sy, v->w, v->h, 16), 3);
++         nir_def *u = ld(b, v->dev, elem_off(b, v->pc[PC_HI_OFF], xlayer, sx, sy, v->w, v->h, 16), 3);
++         nir_def *vi = nir_bcsel(b, nir_flt(b, u, bpix), nir_fsub(b, bpix, u),
++                                 nir_bcsel(b, nir_flt(b, bpix, l), nir_fsub(b, bpix, l), zero3));
++         nir_def *d = fabs3sum(b, vi);
++         nir_def *better = nir_flt(b, d, bestd);
++         bestd = nir_bcsel(b, better, d, bestd);
++         r.vi = nir_bcsel(b, better, vi, r.vi);
++         r.lo = nir_bcsel(b, better, l, r.lo);
++         r.hi = nir_bcsel(b, better, u, r.hi);
++      }
++   return r;
++}
++
++static nir_shader *
++build_s6(void)
++{
++   struct vigie_b v;
++   vigie_begin(&v, "s6", 8, 8);
++   nir_builder *b = &v.b;
++
++   nir_def *bw = nir_ushr_imm(b, nir_iadd_imm(b, v.w, VIGIE_BS - 1), 2);
++   nir_def *bh = nir_ushr_imm(b, nir_iadd_imm(b, v.h, VIGIE_BS - 1), 2);
++   nir_def *tw = nir_ushr_imm(b, nir_iadd_imm(b, v.w, 7), 3);
++   nir_def *th = nir_ushr_imm(b, nir_iadd_imm(b, v.h, 7), 3);
++   nir_def *id = radv_meta_nir_get_global_ids(b, 2);
++   nir_def *x = nir_channel(b, id, 0), *y = nir_channel(b, id, 1);
++   nir_def *go = nir_iand(b, nir_ine_imm(b, ctl(&v, CTL_ISNEW), 0), nir_uge_imm(b, ctl(&v, CTL_COUNT), 3));
++
++   nir_push_if(b, go); /* uniform: the barrier below is reached by the whole workgroup or by none of it */
++   {
++      nir_def *serial = ctl(&v, CTL_SERIAL);
++      nir_def *base = nir_iadd(b, nir_imm_int(b, RADV_XCLIPSE_VIGIE_CTL_BYTES),
++                               nir_imul(b, nir_iand_imm(b, serial, RADV_XCLIPSE_VIGIE_RING - 1), v.pc[PC_SLOT_BYTES]));
++      nir_def *ntiles = nir_imul(b, tw, th);
++
++      nir_push_if(b, nir_iand(b, nir_ult(b, x, v.w), nir_ult(b, y, v.h)));
++      {
++         nir_def *c = ctl(&v, CTL_NEWEST);
++         nir_def *bl_layer = nir_iand_imm(b, nir_iadd_imm(b, c, 3), 3);
++         nir_def *a = nir_iand_imm(b, nir_iadd_imm(b, c, 2), 3);
++         nir_def *bpix = ld(b, v.dev, elem_off(b, nir_imm_int(b, 0), bl_layer, x, y, v.w, v.h, 16), 3);
++         nir_def *bx = nir_udiv_imm(b, x, VIGIE_BS), *by = nir_udiv_imm(b, y, VIGIE_BS);
++
++         struct s6_side sa = s6_side(&v, bpix, x, y, bx, by, bw, bh, v.pc[PC_VA_OFF], a);
++         struct s6_side sc = s6_side(&v, bpix, x, y, bx, by, bw, bh, v.pc[PC_VC_OFF], c);
++
++         nir_def *zero3 = nir_imm_vec3(b, 0, 0, 0);
++         nir_def *same = nir_iand(b, nir_feq(b, nir_fsign(b, sa.vi), nir_fsign(b, sc.vi)), nir_fneu(b, sa.vi, zero3));
++         nir_def *mn = nir_fmin(b, nir_fabs(b, sa.vi), nir_fabs(b, sc.vi));
++         nir_def *sm = nir_bcsel(b, same, mn, zero3);
++         nir_def *score = nir_fmul_imm(b, fabs3sum(b, sm), 1.0f / 3.0f);
++         nir_def *sgv = nir_bcsel(b, same, nir_fmul(b, nir_fsign(b, sa.vi), mn), zero3);
++         nir_def *sg = nir_fadd(b, nir_fadd(b, nir_channel(b, sgv, 0), nir_channel(b, sgv, 1)), nir_channel(b, sgv, 2));
++         nir_def *dac = nir_fmax(b, zero3, nir_fmax(b, nir_fsub(b, sa.lo, sc.hi), nir_fsub(b, sc.lo, sa.hi)));
++         nir_def *marg = nir_fsub(b, score, nir_fmul_imm(b, fabs3sum(b, dac), 1.0f / 3.0f));
++
++         nir_push_if(b, nir_fgt_imm(b, marg, RADV_XCLIPSE_VIGIE_DELTA));
++         {
++            nir_def *t = nir_iadd(b, nir_imul(b, nir_ushr_imm(b, y, 3), tw), nir_ushr_imm(b, x, 3));
++            nir_def *pk_off = nir_iadd(b, base, nir_imul_imm(b, nir_iadd_imm(b, t, 4), 4));
++            nir_global_atomic(b, 32, va(b, v.host, pk_off), marg, .atomic_op = nir_atomic_op_umax);
++            nir_def *q = nir_f2u32(b, nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, marg, RADV_XCLIPSE_VIGIE_FIX), 0.5f)));
++            nir_def *arr = nir_bcsel(b, nir_fgt_imm(b, sg, 0.0f), nir_imm_int(b, 1), nir_imm_int(b, 2));
++            nir_def *m_off = nir_iadd(b, base, nir_imul_imm(b, nir_iadd_imm(b, nir_iadd(b, nir_imul(b, arr, ntiles), t), 4), 4));
++            nir_global_atomic(b, 32, va(b, v.host, m_off), q, .atomic_op = nir_atomic_op_iadd);
++         }
++         nir_pop_if(b, NULL);
++      }
++      nir_pop_if(b, NULL);
++
++      /* the workgroup's atomics are done: count it */
++      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_DEVICE,
++                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_global);
++      nir_push_if(b, nir_ieq_imm(b, nir_load_local_invocation_index(b), 0));
++      {
++         nir_global_atomic(b, 32, va(b, v.host, nir_iadd_imm(b, base, 8)), nir_imm_int(b, 1),
++                           .atomic_op = nir_atomic_op_iadd);
++      }
++      nir_pop_if(b, NULL);
++   }
++   nir_pop_if(b, NULL);
++   return b->shader;
++}
++
++/* ---- pipelines ----------------------------------------------------------------------------------- */
++static VkResult
++get_pipeline(struct radv_device *device, enum vigie_stage stage, VkPipeline *pipeline_out, VkPipelineLayout *layout_out)
++{
++   struct {
++      enum radv_meta_object_key_type type;
++      uint32_t stage;
++   } key;
++   VkResult result;
++
++   memset(&key, 0, sizeof(key));
++   key.type = RADV_META_OBJECT_KEY_XCLIPSE_VIGIE;
++   key.stage = stage;
++
++   const VkDescriptorSetLayoutBinding binding = {
++      .binding = 0,
++      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
++      .descriptorCount = 1,
++      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++   };
++   const VkDescriptorSetLayoutCreateInfo desc_info = {
++      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
++      .bindingCount = 1,
++      .pBindings = &binding,
++   };
++   const VkPushConstantRange pc_range = {
++      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
++      .size = 64,
++   };
++
++   result = vk_meta_get_pipeline_layout(&device->vk, &device->meta_state.device, stage == VIGIE_S1 ? &desc_info : NULL,
++                                        &pc_range, &key, sizeof(key), layout_out);
++   if (result != VK_SUCCESS)
++      return result;
++
++   VkPipeline cached = vk_meta_lookup_pipeline(&device->meta_state.device, &key, sizeof(key));
++   if (cached != VK_NULL_HANDLE) {
++      *pipeline_out = cached;
++      return VK_SUCCESS;
++   }
++
++   nir_shader *cs;
++   switch (stage) {
++   case VIGIE_S1: cs = build_s1(); break;
++   case VIGIE_S1B: cs = build_s1b(); break;
++   case VIGIE_S2: cs = build_s2(); break;
++   case VIGIE_S3: cs = build_s3(); break;
++   case VIGIE_S4: cs = build_s4(); break;
++   case VIGIE_S5: cs = build_s5(); break;
++   default: cs = build_s6(); break;
++   }
++
++   const VkPipelineShaderStageCreateInfo stage_info = {
++      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++      .stage = VK_SHADER_STAGE_COMPUTE_BIT,
++      .module = vk_shader_module_handle_from_nir(cs),
++      .pName = "main",
++   };
++   const VkComputePipelineCreateInfo pipeline_info = {
++      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
++      .stage = stage_info,
++      .layout = *layout_out,
++   };
++
++   result = vk_meta_create_compute_pipeline(&device->vk, &device->meta_state.device, &pipeline_info, &key, sizeof(key),
++                                            pipeline_out);
++   ralloc_free(cs);
++   return result;
++}
++
++static int
++vigie_view_format(VkFormat format, VkFormat *view_format)
++{
++   switch (format) {
++   case VK_FORMAT_R8G8B8A8_UNORM:
++   case VK_FORMAT_R8G8B8A8_SRGB:
++      *view_format = VK_FORMAT_R8G8B8A8_UNORM;
++      return 0;
++   case VK_FORMAT_B8G8R8A8_UNORM:
++   case VK_FORMAT_B8G8R8A8_SRGB:
++      *view_format = VK_FORMAT_B8G8R8A8_UNORM;
++      return 0;
++   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
++   case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
++   case VK_FORMAT_R5G6B5_UNORM_PACK16:
++      *view_format = format;
++      return 0;
++   default:
++      return -1;
++   }
++}
++
++/* ---- the hook --------------------------------------------------------------------------------------- */
++void
++radv_xclipse_vigie_detect(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image,
++                          const VkImageSubresourceRange *range, VkImageLayout layout)
++{
++   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
++   struct radv_xclipse_vigie *g = &device->xclipse_vigie;
++   VkFormat view_format;
++
++   if (image->vk.image_type != VK_IMAGE_TYPE_2D || image->vk.samples != 1 ||
++       vigie_view_format(image->vk.format, &view_format) < 0)
++      return;
++
++   const uint32_t level = range->baseMipLevel;
++   const uint32_t src_w = MAX2(image->vk.extent.width >> level, 1u);
++   const uint32_t src_h = MAX2(image->vk.extent.height >> level, 1u);
++
++   struct radv_xclipse_vigie_res res;
++   const uint32_t present = p_atomic_read(&g->present_count);
++   if (!radv_xclipse_vigie_resources(device, src_w, src_h, &res))
++      return;
++
++   VkPipeline pipelines[VIGIE_NUM_STAGES];
++   VkPipelineLayout layouts[VIGIE_NUM_STAGES];
++   for (unsigned s = 0; s < VIGIE_NUM_STAGES; s++) {
++      if (get_pipeline(device, s, &pipelines[s], &layouts[s]) != VK_SUCCESS)
++         return;
++   }
++
++   radv_cs_add_buffer(device->ws, cmd_buffer->cs->b, res.dev_bo);
++   radv_cs_add_buffer(device->ws, cmd_buffer->cs->b, res.host_bo);
++
++   const uint64_t dev_va = radv_buffer_get_va(res.dev_bo);
++   const uint64_t host_va = radv_buffer_get_va(res.host_bo);
++   const uint32_t constants[16] = {
++      [PC_DEV_LO] = dev_va,         [PC_DEV_HI] = dev_va >> 32,   [PC_HOST_LO] = host_va,
++      [PC_HOST_HI] = host_va >> 32, [PC_W] = res.w,               [PC_H] = res.h,
++      [PC_SRC_W] = src_w,           [PC_SRC_H] = src_h,           [PC_PRESENT] = present,
++      [PC_LO_OFF] = res.lo_off,     [PC_HI_OFF] = res.hi_off,     [PC_L2_OFF] = res.l2_off,
++      [PC_L4_OFF] = res.l4_off,     [PC_VA_OFF] = res.va_off,     [PC_VC_OFF] = res.vc_off,
++      [PC_SLOT_BYTES] = res.slot_bytes,
++   };
++
++   radv_meta_begin(cmd_buffer);
++
++   const VkImageSubresourceRange view_range = {
++      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++      .baseMipLevel = level,
++      .levelCount = 1,
++      .baseArrayLayer = range->baseArrayLayer,
++      .layerCount = 1,
++   };
++   struct radv_image_view src_view;
++   const VkImageViewUsageCreateInfo usage_info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
++      .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
++   };
++   radv_image_view_init(&src_view, device,
++                        &(VkImageViewCreateInfo){
++                           .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++                           .pNext = &usage_info,
++                           .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
++                           .image = radv_image_to_handle(image),
++                           .viewType = VK_IMAGE_VIEW_TYPE_2D,
++                           .format = view_format,
++                           .subresourceRange = view_range,
++                        },
++                        &(struct radv_image_view_extra_create_info){.disable_compression = false});
++
++   const uint32_t gx = res.w, gy = res.h;
++   const uint32_t sync = AC_BARRIER_SYNC_CS | AC_BARRIER_INV_VMEM | AC_BARRIER_INV_SMEM;
++
++   for (unsigned s = 0; s < VIGIE_NUM_STAGES; s++) {
++      radv_meta_bind_compute_pipeline(cmd_buffer, pipelines[s]);
++      if (s == VIGIE_S1) {
++         radv_meta_bind_descriptors(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, layouts[s], 1,
++                                    (VkDescriptorGetInfoEXT[]){{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
++                                                                .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
++                                                                .data.pSampledImage = (VkDescriptorImageInfo[]){
++                                                                   {
++                                                                      .sampler = VK_NULL_HANDLE,
++                                                                      .imageView = radv_image_view_to_handle(&src_view),
++                                                                      .imageLayout = layout,
++                                                                   },
++                                                                }}});
++      }
++      radv_meta_push_constants(cmd_buffer, layouts[s], VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), constants);
++
++      switch (s) {
++      case VIGIE_S1:
++      case VIGIE_S4:
++      case VIGIE_S6:
++         radv_unaligned_dispatch(cmd_buffer, gx, gy, 1);
++         break;
++      case VIGIE_S1B:
++         radv_unaligned_dispatch(cmd_buffer, MAX2(res.w / 2, 1u), MAX2(res.h / 2, 1u), 1);
++         break;
++      case VIGIE_S2:
++         radv_unaligned_dispatch(cmd_buffer, 1, 1, 1);
++         break;
++      case VIGIE_S3:
++         radv_unaligned_dispatch(cmd_buffer, S3_LANES, 1, 1);
++         break;
++      case VIGIE_S5:
++         radv_unaligned_dispatch(cmd_buffer, DIV_ROUND_UP(res.w, VIGIE_BS), DIV_ROUND_UP(res.h, VIGIE_BS), 1);
++         break;
++      default:
++         break;
++      }
++      cmd_buffer->state.flush_bits |= sync;
++   }
++
++   /* the host reads the tile slots a few frames later */
++   cmd_buffer->state.flush_bits |= AC_BARRIER_WB_L2;
++
++   radv_meta_end(cmd_buffer);
++   radv_image_view_finish(&src_view);
++}
+diff --git a/src/amd/vulkan/radv_android.c b/src/amd/vulkan/radv_android.c
+index 088ce50..7609fa3 100644
+--- a/src/amd/vulkan/radv_android.c
++++ b/src/amd/vulkan/radv_android.c
+@@ -286,6 +286,7 @@ radv_QueueSignalReleaseImageANDROID(VkQueue queue_h, uint32_t waitSemaphoreCount
+ 
+    VK_FROM_HANDLE(radv_queue, queue, queue_h);
+    radv_xclipse_vrs_frame(radv_queue_device(queue));
++   radv_xclipse_vigie_frame(radv_queue_device(queue));
+ 
+    return vk_common_QueueSignalReleaseImageANDROID(queue_h, waitSemaphoreCount, pWaitSemaphores,
+                                                    image_h, pNativeFenceFd);
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index 6f39995..dbe3f8f 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -3064,6 +3064,9 @@ radv_get_binning_state(struct radv_cmd_buffer *cmd_buffer)
+    unsigned pa_sc_binner_cntl_0;
+    VkExtent2D bin_size;
+ 
++   if (radv_xclipse_vigie_remedy(device) & RADV_XCLIPSE_VIGIE_R5)
++      return radv_get_disabled_binning_state(cmd_buffer); /* Vigie remedy r5: no primitive binning */
++
+    if (pdev->info.gfx_level >= GFX10) {
+       bin_size = radv_gfx10_compute_bin_size(cmd_buffer);
+    } else {
+@@ -9384,6 +9387,10 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
+        */
+       cmd_buffer->state.flush_bits |= cmd_buffer->active_query_flush_bits;
+ 
++      /* Vigie remedy r3: every cache written back and invalidated at the end of each command buffer */
++      if (radv_xclipse_vigie_remedy(device) & RADV_XCLIPSE_VIGIE_R3)
++         cmd_buffer->state.flush_bits |= RADV_XCLIPSE_VIGIE_FULL_FLUSH;
++
+       /* Flush noncoherent images when needed so we can assume they're clean on the start of a
+        * command buffer.
+        */
+@@ -11973,6 +11980,9 @@ radv_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pRe
+ {
+    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+ 
++   if (radv_xclipse_vigie_remedy(radv_cmd_buffer_device(cmd_buffer)) & RADV_XCLIPSE_VIGIE_R2)
++      cmd_buffer->state.flush_bits |= RADV_XCLIPSE_VIGIE_FULL_FLUSH; /* Vigie remedy r2 */
++
+    if (unlikely(cmd_buffer->xprof_slot))
+       radv_xprof_begin_rendering(cmd_buffer, pRenderingInfo);
+ 
+@@ -12008,6 +12018,9 @@ radv_CmdEndRendering2KHR(VkCommandBuffer commandBuffer, const VkRenderingEndInfo
+    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+ 
+    radv_cmd_buffer_end_rendering(cmd_buffer, pRenderingEndInfo);
++
++   if (radv_xclipse_vigie_remedy(radv_cmd_buffer_device(cmd_buffer)) & RADV_XCLIPSE_VIGIE_R2)
++      cmd_buffer->state.flush_bits |= RADV_XCLIPSE_VIGIE_FULL_FLUSH; /* Vigie remedy r2 */
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -16651,6 +16664,8 @@ radv_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t base_x, uint32_t ba
+    info.offsets[0] = base_x;
+    info.offsets[1] = base_y;
+    info.offsets[2] = base_z;
++   if (radv_xclipse_vigie_remedy(radv_cmd_buffer_device(cmd_buffer)) & RADV_XCLIPSE_VIGIE_R2)
++      cmd_buffer->state.flush_bits |= RADV_XCLIPSE_VIGIE_FULL_FLUSH; /* Vigie remedy r2 */
+    radv_compute_dispatch(cmd_buffer, &info);
+ }
+ 
+@@ -16678,6 +16693,8 @@ radv_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer, const VkDispatchIndi
+ {
+    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+    struct radv_dispatch_info info = {.indirect_va = pInfo->addressRange.address};
++   if (radv_xclipse_vigie_remedy(radv_cmd_buffer_device(cmd_buffer)) & RADV_XCLIPSE_VIGIE_R2)
++      cmd_buffer->state.flush_bits |= RADV_XCLIPSE_VIGIE_FULL_FLUSH; /* Vigie remedy r2 */
+ 
+    radv_compute_dispatch(cmd_buffer, &info);
+ }
+@@ -17579,6 +17596,11 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+    if (has_image_transitions ||
+        (dst_stage_mask != VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT && dst_stage_mask != VK_PIPELINE_STAGE_2_NONE))
+       radv_stage_flush(cmd_buffer, src_stage_mask, dst_stage_mask);
++   if ((radv_xclipse_vigie_remedy(device) & RADV_XCLIPSE_VIGIE_R1) && cmd_buffer->qf != RADV_QUEUE_TRANSFER) {
++      /* Vigie remedy r1: every barrier waits for everything and flushes every cache */
++      src_flush_bits |= RADV_XCLIPSE_VIGIE_FULL_FLUSH;
++      dst_flush_bits |= RADV_XCLIPSE_VIGIE_FULL_FLUSH;
++   }
+    cmd_buffer->state.flush_bits |= src_flush_bits;
+ 
+    radv_gang_barrier(cmd_buffer, src_stage_mask, 0);
+@@ -17661,6 +17683,28 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+    radv_describe_barrier_end(cmd_buffer);
+ }
+ 
++static void
++radv_xclipse_vigie_barrier(struct radv_cmd_buffer *cmd_buffer, const VkDependencyInfo *dep)
++{
++   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
++      const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
++      if (b->newLayout != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR || b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
++          b->oldLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR || !(b->subresourceRange.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT))
++         continue;
++      VK_FROM_HANDLE(radv_image, image, b->image);
++      const VkImageSubresourceRange *range = &b->subresourceRange;
++
++      /* what the application wrote into the image must be visible to the detector's compute shaders */
++      radv_stage_flush(cmd_buffer, b->srcStageMask, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
++      cmd_buffer->state.flush_bits |=
++         radv_src_access_flush(cmd_buffer, b->srcStageMask, b->srcAccessMask, 0, image, range) |
++         radv_dst_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, 0,
++                               image, range);
++      radv_xclipse_vigie_detect(cmd_buffer, image, range, b->oldLayout);
++      break;
++   }
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ radv_CmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo *pDependencyInfo)
+ {
+@@ -17673,6 +17717,11 @@ radv_CmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo *
+       barrier_reason = RGP_BARRIER_EXTERNAL_CMD_PIPELINE_BARRIER;
+    }
+ 
++   /* Vigie: an image handed to the presentation engine is measured first, as it will be shown. */
++   if (unlikely(radv_cmd_buffer_device(cmd_buffer)->xclipse_vigie.mode) && cmd_buffer->qf == RADV_QUEUE_GENERAL &&
++       !cmd_buffer->vk.runtime_rp_barrier && !cmd_buffer->state.render.active)
++      radv_xclipse_vigie_barrier(cmd_buffer, pDependencyInfo);
++
+    radv_barrier(cmd_buffer, 1, pDependencyInfo, barrier_reason);
+ }
+ 
+diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+index c79b17b..278019f 100644
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -1736,6 +1736,10 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
+       }
+    }
+ 
++   /* Vigie: flicker measured on the presented image, and driver-side remedies (debug.radv_xclipse_vigie,
++    * debug.radv_xclipse_vigie_fix; radv_xclipse_vigie.h). */
++   radv_xclipse_vigie_init(device);
++
+    device->force_aniso = MIN2(16, (int)debug_get_num_option("RADV_TEX_ANISO", -1));
+    if (device->force_aniso >= 0) {
+       fprintf(stderr, "radv: Forcing anisotropy filter to %ix\n", 1 << util_logbase2(device->force_aniso));
+@@ -1981,6 +1985,7 @@ radv_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+       radv_xclipse_power_hold_put();
+ 
+    radv_xclipse_vrs_finish(device);
++   radv_xclipse_vigie_finish(device);
+ 
+    radv_destroy_device(device, pAllocator);
+ }
+diff --git a/src/amd/vulkan/radv_device.h b/src/amd/vulkan/radv_device.h
+index 7a9fab2..d2dcf76 100644
+--- a/src/amd/vulkan/radv_device.h
++++ b/src/amd/vulkan/radv_device.h
+@@ -32,6 +32,7 @@
+ #include "vk_texcompress_etc2.h"
+ 
+ #include "radv_xclipse_vrs.h"
++#include "radv_xclipse_vigie.h"
+ 
+ #define RADV_NUM_HW_CTX (RADEON_CTX_PRIORITY_REALTIME + 1)
+ 
+@@ -180,6 +181,7 @@ struct radv_device {
+ 
+    /* Xclipse: adaptive shading-rate governor (radv_xclipse_vrs.c). */
+    struct radv_xclipse_vrs xclipse_vrs;
++   struct radv_xclipse_vigie xclipse_vigie;
+ 
+    /* MSAA sample locations.
+     * The first index is the sample index.
+diff --git a/src/amd/vulkan/radv_xclipse_vigie.c b/src/amd/vulkan/radv_xclipse_vigie.c
+new file mode 100644
+index 0000000..2ed5c33
+--- /dev/null
++++ b/src/amd/vulkan/radv_xclipse_vigie.c
+@@ -0,0 +1,517 @@
++/*
++ * Copyright © 2026 Nova contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Vigie, host side: resources, readback of the tile sums, flicker energy, controller.
++ * The design and the constants are in radv_xclipse_vigie.h. */
++
++#include "radv_xclipse_vigie.h"
++#include "radv_buffer.h"
++#include "radv_device.h"
++#include "radv_physical_device.h"
++
++#include <math.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "util/os_time.h"
++#include "util/u_atomic.h"
++
++#ifdef __ANDROID__
++#include <android/log.h>
++#include <sys/system_properties.h>
++#endif
++
++/* Remedies tried one by one, from the cheapest (assumed) to the most expensive. */
++static const uint32_t vigie_order[] = {RADV_XCLIPSE_VIGIE_R4, RADV_XCLIPSE_VIGIE_R5, RADV_XCLIPSE_VIGIE_R3,
++                                       RADV_XCLIPSE_VIGIE_R2, RADV_XCLIPSE_VIGIE_R1};
++#define VIGIE_NORDER    5
++#define VIGIE_TRIGGER   0.10f /* 2 s moving mean of the energy that starts a search */
++#define VIGIE_LOOK      10    /* quads between two looks of the test */
++#define VIGIE_MAXQ      120   /* quads before "no effect" (64 s at 60 presents a second) */
++#define VIGIE_Z         2.638 /* one-sided normal quantile of 0.05 / 12 (Bonferroni over the looks) */
++#define VIGIE_BLOCK     8     /* presents a block */
++#define VIGIE_DROP      2     /* presents dropped after each switch */
++#define VIGIE_LAG       16    /* presents after a quad's end before it is closed */
++
++static void PRINTFLIKE(1, 2)
++vigie_log(const char *fmt, ...)
++{
++   char buf[512];
++   va_list ap;
++   va_start(ap, fmt);
++   vsnprintf(buf, sizeof(buf), fmt, ap);
++   va_end(ap);
++#ifdef __ANDROID__
++   __android_log_print(ANDROID_LOG_INFO, "radv-xclipse-vigie", "%s", buf);
++#else
++   fprintf(stderr, "radv-xclipse-vigie: %s\n", buf);
++#endif
++}
++
++static const char *
++vigie_option(const char *env, const char *prop, char *buf, size_t size)
++{
++   const char *e = getenv(env);
++   if (e && e[0])
++      return e;
++#ifdef __ANDROID__
++   if (size >= PROP_VALUE_MAX && __system_property_get(prop, buf) > 0 && buf[0])
++      return buf;
++#else
++   (void)prop;
++   (void)buf;
++   (void)size;
++#endif
++   return NULL;
++}
++
++static uint32_t
++vigie_parse_remedies(const char *s)
++{
++   uint32_t m = 0;
++   for (const char *p = s; p && *p; p++) {
++      if ((p[0] == 'r' || p[0] == 'R') && p[1] >= '1' && p[1] <= '5')
++         m |= 1u << (p[1] - '1');
++   }
++   return m;
++}
++
++static void
++vigie_remedy_names(uint32_t m, char *buf, size_t size)
++{
++   buf[0] = 0;
++   for (unsigned i = 0; i < 5; i++) {
++      if (m & (1u << i)) {
++         size_t l = strlen(buf);
++         snprintf(buf + l, size - l, "%sr%u", l ? "," : "", i + 1);
++      }
++   }
++   if (!buf[0])
++      snprintf(buf, size, "none");
++}
++
++void
++radv_xclipse_vigie_init(struct radv_device *device)
++{
++   struct radv_xclipse_vigie *g = &device->xclipse_vigie;
++   char buf[128];
++
++   memset(g, 0, sizeof(*g));
++   mtx_init(&g->mtx, mtx_plain);
++   g->backoff_s = 60;
++   g->maxq = VIGIE_MAXQ;
++
++   const char *fix = vigie_option("RADV_XCLIPSE_VIGIE_FIX", "debug.radv_xclipse_vigie_fix", buf, sizeof(buf));
++   g->base = vigie_parse_remedies(fix);
++   p_atomic_set(&g->remedy, g->base);
++
++   const char *m = vigie_option("RADV_XCLIPSE_VIGIE", "debug.radv_xclipse_vigie", buf, sizeof(buf));
++   if (m && !strcmp(m, "log"))
++      g->mode = RADV_XCLIPSE_VIGIE_LOG;
++   else if (m && !strcmp(m, "auto"))
++      g->mode = RADV_XCLIPSE_VIGIE_AUTO;
++
++   if (g->mode || g->base) {
++      char names[32];
++      vigie_remedy_names(g->base, names, sizeof(names));
++      vigie_log("%s, remedies from launch: %s", g->mode == RADV_XCLIPSE_VIGIE_AUTO ? "auto"
++                                                : g->mode == RADV_XCLIPSE_VIGIE_LOG  ? "log"
++                                                                                      : "off",
++                names);
++   }
++}
++
++void
++radv_xclipse_vigie_finish(struct radv_device *device)
++{
++   struct radv_xclipse_vigie *g = &device->xclipse_vigie;
++
++   if (g->have_res) {
++      radv_bo_destroy(device, NULL, g->res.dev_bo);
++      radv_bo_destroy(device, NULL, g->res.host_bo);
++   }
++   for (unsigned i = 0; i < g->nzombies; i++)
++      radv_bo_destroy(device, NULL, g->zombies[i]);
++   g->have_res = false;
++   g->nzombies = 0;
++   mtx_destroy(&g->mtx);
++}
++
++static void
++vigie_bury(struct radv_device *device, struct radeon_winsys_bo *bo)
++{
++   struct radv_xclipse_vigie *g = &device->xclipse_vigie;
++   /* a buffer of an earlier size may still be used by command buffers in flight: kept until the
++    * device goes, except the oldest when the list is full (long out of use by then) */
++   if (g->nzombies == RADV_XCLIPSE_VIGIE_ZOMBIE) {
++      radv_bo_destroy(device, NULL, g->zombies[0]);
++      memmove(g->zombies, g->zombies + 1, sizeof(g->zombies[0]) * (RADV_XCLIPSE_VIGIE_ZOMBIE - 1));
++      g->nzombies--;
++   }
++   g->zombies[g->nzombies++] = bo;
++}
++
++bool
++radv_xclipse_vigie_resources(struct radv_device *device, uint32_t src_w, uint32_t src_h,
++                             struct radv_xclipse_vigie_res *res)
++{
++   struct radv_xclipse_vigie *g = &device->xclipse_vigie;
++   const uint32_t w = src_w / 8, h = src_h / 8;
++
++   if (w < RADV_XCLIPSE_VIGIE_MIN_DIM || h < RADV_XCLIPSE_VIGIE_MIN_DIM || w > RADV_XCLIPSE_VIGIE_MAX_DIM ||
++       h > RADV_XCLIPSE_VIGIE_MAX_DIM)
++      return false;
++
++   mtx_lock(&g->mtx);
++   if (g->have_res && g->res.w == w && g->res.h == h) {
++      *res = g->res;
++      mtx_unlock(&g->mtx);
++      return true;
++   }
++
++   struct radv_xclipse_vigie_res r = {.w = w, .h = h};
++   const uint32_t p = w * h, lbytes = 4 * p * 16;
++   const uint32_t w2 = w / 2, h2 = h / 2, w4 = w2 / 2, h4 = h2 / 2;
++   const uint32_t bw = DIV_ROUND_UP(w, 4), bh = DIV_ROUND_UP(h, 4);
++   const uint32_t tw = DIV_ROUND_UP(w, 8), th = DIV_ROUND_UP(h, 8);
++   r.lo_off = lbytes;
++   r.hi_off = 2 * lbytes;
++   r.l2_off = 3 * lbytes;
++   r.l4_off = r.l2_off + 4 * w2 * h2 * 4;
++   r.va_off = align(r.l4_off + 4 * w4 * h4 * 4, 8);
++   r.vc_off = r.va_off + bw * bh * 8;
++   const uint64_t dev_size = r.vc_off + bw * bh * 8;
++   r.slot_bytes = (4 + 3 * tw * th) * 4;
++   const uint64_t host_size = RADV_XCLIPSE_VIGIE_CTL_BYTES + RADV_XCLIPSE_VIGIE_RING * (uint64_t)r.slot_bytes;
++
++   VkResult result = radv_bo_create(device, NULL, dev_size, 256, RADEON_DOMAIN_VRAM,
++                                    RADEON_FLAG_NO_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING,
++                                    RADV_BO_PRIORITY_SCRATCH, 0, true, &r.dev_bo);
++   if (result != VK_SUCCESS) {
++      mtx_unlock(&g->mtx);
++      return false;
++   }
++   result = radv_bo_create(device, NULL, host_size, 4096, RADEON_DOMAIN_GTT,
++                           RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING, RADV_BO_PRIORITY_SCRATCH, 0,
++                           true, &r.host_bo);
++   if (result != VK_SUCCESS) {
++      radv_bo_destroy(device, NULL, r.dev_bo);
++      mtx_unlock(&g->mtx);
++      return false;
++   }
++   uint32_t *map = radv_buffer_map(device->ws, r.host_bo);
++   if (!map) {
++      radv_bo_destroy(device, NULL, r.dev_bo);
++      radv_bo_destroy(device, NULL, r.host_bo);
++      mtx_unlock(&g->mtx);
++      return false;
++   }
++   memset(map, 0, host_size);
++   map[0] = 3; /* newest layer: the first frame goes to layer 0 */
++   for (unsigned s = 0; s < RADV_XCLIPSE_VIGIE_RING; s++)
++      map[(RADV_XCLIPSE_VIGIE_CTL_BYTES + s * r.slot_bytes) / 4] = UINT32_MAX;
++
++   if (g->have_res) {
++      vigie_bury(device, g->res.dev_bo);
++      vigie_bury(device, g->res.host_bo);
++   }
++   g->res = r;
++   g->host_map = map;
++   g->groups = tw * th;
++   g->have_res = true;
++   g->last_serial = 0;
++   g->ewin_n = g->ewin_i = 0;
++   *res = r;
++   mtx_unlock(&g->mtx);
++
++   vigie_log("detector on %ux%u presents (%ux%u low resolution)", src_w, src_h, w, h);
++   return true;
++}
++
++/* ---- flicker energy of one frame from its tile slot ------------------------------------------- */
++static float
++vigie_energy(const uint32_t *slot, uint32_t tw, uint32_t th, unsigned *nevents)
++{
++   const uint32_t n = tw * th;
++   const uint32_t *pk = slot + 4, *mp = slot + 4 + n, *mn = slot + 4 + 2 * n;
++   uint16_t stack[RADV_XCLIPSE_VIGIE_MAX_DIM / 8 * RADV_XCLIPSE_VIGIE_MAX_DIM / 8];
++   uint8_t seen[RADV_XCLIPSE_VIGIE_MAX_DIM / 8 * RADV_XCLIPSE_VIGIE_MAX_DIM / 8];
++   float e = 0;
++
++   memset(seen, 0, n);
++   for (uint32_t t = 0; t < n; t++) {
++      if (seen[t] || !pk[t])
++         continue;
++      /* 8-connected cluster of tiles holding any margin */
++      float peak = 0;
++      double bright = 0, dark = 0;
++      unsigned sp = 0;
++      stack[sp++] = t;
++      seen[t] = 1;
++      while (sp) {
++         const uint32_t c = stack[--sp];
++         float pf;
++         memcpy(&pf, &pk[c], 4);
++         peak = MAX2(peak, pf);
++         bright += mp[c] / RADV_XCLIPSE_VIGIE_FIX;
++         dark += mn[c] / RADV_XCLIPSE_VIGIE_FIX;
++         const int cx = c % tw, cy = c / tw;
++         for (int dy = -1; dy <= 1; dy++)
++            for (int dx = -1; dx <= 1; dx++) {
++               const int x = cx + dx, y = cy + dy;
++               if (x < 0 || y < 0 || x >= (int)tw || y >= (int)th)
++                  continue;
++               const uint32_t k = y * tw + x;
++               if (!seen[k] && pk[k]) {
++                  seen[k] = 1;
++                  stack[sp++] = k;
++               }
++            }
++      }
++      if (peak > RADV_XCLIPSE_VIGIE_PEAK) {
++         e += MIN2(1.0f, (float)(dark + RADV_XCLIPSE_VIGIE_C_POS * bright) / RADV_XCLIPSE_VIGIE_M0);
++         (*nevents)++;
++      }
++   }
++   return e;
++}
++
++/* ---- controller --------------------------------------------------------------------------------- */
++static int
++vigie_cmp_abs(const void *a, const void *b)
++{
++   const float x = fabsf(*(const float *)a), y = fabsf(*(const float *)b);
++   return x < y ? -1 : x > y;
++}
++
++/* One-sided signed-rank test that the paired differences (off - on) are positive. */
++static bool
++vigie_effective(const float *d, unsigned n)
++{
++   float v[RADV_XCLIPSE_VIGIE_QUADS];
++   unsigned m = 0;
++   for (unsigned i = 0; i < n; i++)
++      if (fabsf(d[i]) > 1e-9f)
++         v[m++] = d[i];
++   if (m < 6)
++      return false;
++   qsort(v, m, sizeof(v[0]), vigie_cmp_abs);
++   double wplus = 0;
++   for (unsigned i = 0; i < m; i++)
++      if (v[i] > 0)
++         wplus += i + 1;
++   const double mean = m * (m + 1) / 4.0;
++   const double sd = sqrt(m * (m + 1) * (2.0 * m + 1) / 24.0);
++   return (wplus - mean) / sd > VIGIE_Z;
++}
++
++static void
++vigie_start(struct radv_xclipse_vigie *g, uint32_t mask)
++{
++   g->test = mask & ~g->base;
++   g->t0 = p_atomic_read(&g->present_count);
++   g->nd = 0;
++   memset(g->na, 0, sizeof(g->na));
++   memset(g->nb, 0, sizeof(g->nb));
++   memset(g->qa, 0, sizeof(g->qa));
++   memset(g->qb, 0, sizeof(g->qb));
++}
++
++/* The next individual remedy to test from step s on (1-based), or 0 when none is left. */
++static unsigned
++vigie_next_step(const struct radv_xclipse_vigie *g, unsigned s)
++{
++   for (; s <= VIGIE_NORDER; s++)
++      if (!(g->base & vigie_order[s - 1]))
++         return s;
++   return 0;
++}
++
++static void
++vigie_conclude(struct radv_xclipse_vigie *g, bool effective, uint64_t now)
++{
++   char names[32];
++
++   if (g->step == 0) {
++      if (!effective) {
++         vigie_log("no remedy changes the flicker measured (%u quads): the cause is outside the driver "
++                   "(game, emulator, shader translation); next try in %u s",
++                   g->nd, g->backoff_s);
++         g->test = 0;
++         g->next_try_ns = now + (uint64_t)g->backoff_s * 1000000000ull;
++         g->backoff_s = MIN2(g->backoff_s * 2, 960u);
++         g->maxq = MIN2(g->maxq * 2, (unsigned)RADV_XCLIPSE_VIGIE_QUADS);
++         return;
++      }
++      g->all_helped = true;
++      g->confirming = false;
++      g->step = vigie_next_step(g, 1);
++      vigie_log("the remedies together lower the flicker (%u quads); trying each alone", g->nd);
++   } else if (effective && !g->confirming) {
++      g->confirming = true;
++      vigie_remedy_names(vigie_order[g->step - 1], names, sizeof(names));
++      vigie_log("%s alone lowers the flicker (%u quads); confirming", names, g->nd);
++   } else if (effective) {
++      g->base |= vigie_order[g->step - 1];
++      vigie_remedy_names(g->base, names, sizeof(names));
++      vigie_log("remedy found, kept until the game closes: %s. To apply it from launch: "
++                "adb shell setprop debug.radv_xclipse_vigie_fix %s",
++                names, names);
++      g->test = 0;
++      g->step = 0;
++      g->confirming = false;
++      g->next_try_ns = now + 600ull * 1000000000ull;
++      return;
++   } else {
++      g->confirming = false;
++      g->step = vigie_next_step(g, g->step + 1);
++   }
++
++   if (g->step == 0) {
++      /* each alone was not enough: keep them all */
++      g->base |= RADV_XCLIPSE_VIGIE_ALL;
++      vigie_remedy_names(g->base, names, sizeof(names));
++      vigie_log("no single remedy is enough, all kept: %s. To apply them from launch: "
++                "adb shell setprop debug.radv_xclipse_vigie_fix %s",
++                names, names);
++      g->test = 0;
++      g->next_try_ns = now + 600ull * 1000000000ull;
++      return;
++   }
++   vigie_start(g, vigie_order[g->step - 1]);
++}
++
++/* Energy e of the frame presented as present p. */
++static void
++vigie_feed(struct radv_xclipse_vigie *g, uint32_t p, float e, uint64_t now)
++{
++   g->ewin[g->ewin_i] = e;
++   g->ewin_i = (g->ewin_i + 1) % RADV_XCLIPSE_VIGIE_WIN;
++   g->ewin_n = MIN2(g->ewin_n + 1, (unsigned)RADV_XCLIPSE_VIGIE_WIN);
++
++   if (g->test) {
++      const uint32_t rel = p - g->t0;
++      const uint8_t a = g->arm[p % RADV_XCLIPSE_VIGIE_ARMS];
++      const unsigned q = rel / (4 * VIGIE_BLOCK);
++      if ((int32_t)rel >= 0 && (a & 4) && !(a & 2) && q >= g->nd && q < RADV_XCLIPSE_VIGIE_QUADS) {
++         if (a & 1) {
++            g->qb[q] += e;
++            g->nb[q]++;
++         } else {
++            g->qa[q] += e;
++            g->na[q]++;
++         }
++      }
++      return;
++   }
++
++   if (g->mode != RADV_XCLIPSE_VIGIE_AUTO || g->ewin_n < RADV_XCLIPSE_VIGIE_WIN || now < g->next_try_ns)
++      return;
++   float mean = 0;
++   for (unsigned i = 0; i < RADV_XCLIPSE_VIGIE_WIN; i++)
++      mean += g->ewin[i];
++   mean /= RADV_XCLIPSE_VIGIE_WIN;
++   if (mean > VIGIE_TRIGGER && (RADV_XCLIPSE_VIGIE_ALL & ~g->base)) {
++      vigie_log("flicker measured: %.3f a frame over the last 2 s; testing the remedies together", mean);
++      g->step = 0;
++      g->confirming = false;
++      vigie_start(g, RADV_XCLIPSE_VIGIE_ALL);
++   }
++}
++
++/* Closes the quads whose presents are all past, and looks at the test every VIGIE_LOOK quads. */
++static void
++vigie_close_quads(struct radv_xclipse_vigie *g, uint32_t present, uint64_t now)
++{
++   while (g->test && g->nd < g->maxq) {
++      const uint32_t end = g->t0 + (g->nd + 1) * 4 * VIGIE_BLOCK + VIGIE_LAG;
++      if ((int32_t)(present - end) < 0)
++         return;
++      const unsigned q = g->nd;
++      g->d[q] = (g->na[q] && g->nb[q]) ? 12.0f * (g->qa[q] / g->na[q] - g->qb[q] / g->nb[q]) : 0.0f;
++      g->nd++;
++      if (g->nd % VIGIE_LOOK == 0) {
++         if (vigie_effective(g->d, g->nd)) {
++            vigie_conclude(g, true, now);
++            continue;
++         }
++         if (g->nd >= g->maxq)
++            vigie_conclude(g, false, now);
++      }
++   }
++}
++
++void
++radv_xclipse_vigie_frame(struct radv_device *device)
++{
++   struct radv_xclipse_vigie *g = &device->xclipse_vigie;
++
++   if (!g->mode)
++      return;
++
++   const uint32_t present = p_atomic_inc_return(&g->present_count);
++   const uint64_t now = os_time_get_nano();
++
++   mtx_lock(&g->mtx);
++
++   /* tiles of the frames the GPU has finished: never waits, gives a slot up after a few presents */
++   if (g->have_res) {
++      const uint32_t tw = DIV_ROUND_UP(g->res.w, 8), th = DIV_ROUND_UP(g->res.h, 8);
++      const uint32_t serial = p_atomic_read(&g->host_map[4]);
++      while (g->last_serial != serial) {
++         const uint32_t s = g->last_serial + 1;
++         const uint32_t *slot = g->host_map + (RADV_XCLIPSE_VIGIE_CTL_BYTES +
++                                               (s & (RADV_XCLIPSE_VIGIE_RING - 1)) * g->res.slot_bytes) / 4;
++         const bool late = serial - s > 4;
++         if (slot[0] != s || slot[2] != g->groups) {
++            if (!late)
++               break;
++            g->last_serial = s; /* no tiles for it (fewer than three frames kept, or lost) */
++            continue;
++         }
++         uint32_t copy[4 + 3 * (RADV_XCLIPSE_VIGIE_MAX_DIM / 8) * (RADV_XCLIPSE_VIGIE_MAX_DIM / 8)];
++         memcpy(copy, slot, g->res.slot_bytes);
++         unsigned nev = 0;
++         const float e = vigie_energy(copy, tw, th, &nev);
++         g->last_serial = s;
++         g->log_sum += e;
++         g->log_frames++;
++         g->log_events += nev;
++         vigie_feed(g, copy[1], e, now);
++      }
++   }
++
++   if (g->test)
++      vigie_close_quads(g, present, now);
++
++   /* arm of the frame recorded next (it will be present number "present") */
++   uint32_t remedy = g->base;
++   uint8_t arm = 0;
++   if (g->test) {
++      const uint32_t rel = present - g->t0;
++      const bool on = ((rel / VIGIE_BLOCK) % 4 == 1) || ((rel / VIGIE_BLOCK) % 4 == 2);
++      arm = 4 | (on ? 1 : 0) | ((rel % VIGIE_BLOCK) < VIGIE_DROP ? 2 : 0);
++      if (on)
++         remedy |= g->test;
++   }
++   g->arm[present % RADV_XCLIPSE_VIGIE_ARMS] = arm;
++   p_atomic_set(&g->remedy, remedy);
++
++   if (now >= g->log_next_ns) {
++      if (g->log_next_ns && g->log_frames) {
++         char names[32];
++         vigie_remedy_names(g->base, names, sizeof(names));
++         vigie_log("flicker energy %.3f a frame over %u frames, %u events; remedies kept: %s%s",
++                   g->log_sum / g->log_frames, g->log_frames, g->log_events, names, g->test ? "; testing" : "");
++      }
++      g->log_sum = 0;
++      g->log_frames = g->log_events = 0;
++      g->log_next_ns = now + 10ull * 1000000000ull;
++   }
++
++   mtx_unlock(&g->mtx);
++}
+diff --git a/src/amd/vulkan/radv_xclipse_vigie.h b/src/amd/vulkan/radv_xclipse_vigie.h
+new file mode 100644
+index 0000000..0ad57f0
+--- /dev/null
++++ b/src/amd/vulkan/radv_xclipse_vigie.h
+@@ -0,0 +1,145 @@
++/*
++ * Copyright © 2026 Nova contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef RADV_XCLIPSE_VIGIE_H
++#define RADV_XCLIPSE_VIGIE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "vulkan/vulkan_core.h"
++#include "c11/threads.h"
++#include "util/u_atomic.h"
++
++/* Vigie: flicker measured on the presented image, and the driver-side remedy that removes it.
++ *
++ * A flicker, a texture that jumps or an object missing for one frame share one signature: for one
++ * or two frames an area leaves what the frame before and the frame after show, while those two
++ * agree with each other. Wanted effects (motion, cuts, fades) do not have it, or much less.
++ *
++ * Detector (meta/radv_meta_xclipse_vigie.c): at the application's barrier that hands a swapchain
++ * image to the presentation engine, compute shaders compare the image, at 1/8 resolution, with the
++ * two kept before it, after global and per-block motion compensation, and add up per 8x8 tile how
++ * far it leaves both neighbours' ranges. The host reads the tiles back a few frames later (never
++ * waits) and turns them into one flicker energy per frame.
++ *
++ * Controller (radv_xclipse_vigie.c): when the 2 s moving mean of the energy goes above 0.10, the
++ * driver tries remedies that do not change a correct rendering (full barriers, synchronisation at
++ * pass boundaries, cache flushes at command buffer boundaries, no fast clears, no primitive
++ * binning). Periods with and without the remedy alternate (blocks of 8 presents, order A B B A,
++ * the first 2 presents of a block dropped); a one-sided signed-rank test looks every 10 quads, up
++ * to 120. All remedies together first; if they help, each alone by rising cost, and one is kept
++ * only when a second test confirms it. The result is written to the log, with the property line
++ * that applies it from launch. Simulated on measured energies (tools/gpu-algos/vigiesim2.py): the
++ * right answer 90 to 100 % of the time for a glitch every 30 frames, in about 3 to 4 minutes.
++ *
++ * debug.radv_xclipse_vigie (RADV_XCLIPSE_VIGIE): off (default), log (measure only, a line every
++ *    10 s), auto (measure and search a remedy).
++ * debug.radv_xclipse_vigie_fix (RADV_XCLIPSE_VIGIE_FIX): remedies applied from launch, for
++ *    example "r4,r5".
++ */
++
++#define RADV_XCLIPSE_VIGIE_DUP       0.002f /* largest luma change below which a present repeats the last image */
++#define RADV_XCLIPSE_VIGIE_DELTA     0.02f  /* margin that enters the tile sums */
++#define RADV_XCLIPSE_VIGIE_FIX       4096.0f
++#define RADV_XCLIPSE_VIGIE_PEAK      0.05f  /* an event counts when its strongest pixel exceeds this */
++#define RADV_XCLIPSE_VIGIE_M0        10.0f  /* event weight: min(1, (dark + C_POS * bright mass) / M0) */
++#define RADV_XCLIPSE_VIGIE_C_POS     0.25f
++#define RADV_XCLIPSE_VIGIE_RING      8      /* tile slots */
++#define RADV_XCLIPSE_VIGIE_CTL_BYTES 128
++#define RADV_XCLIPSE_VIGIE_MAX_DIM   512    /* low-resolution size limit (4096 presented pixels) */
++#define RADV_XCLIPSE_VIGIE_MIN_DIM   16
++
++enum radv_xclipse_vigie_mode {
++   RADV_XCLIPSE_VIGIE_OFF = 0,
++   RADV_XCLIPSE_VIGIE_LOG,
++   RADV_XCLIPSE_VIGIE_AUTO,
++};
++
++enum radv_xclipse_vigie_remedy {
++   RADV_XCLIPSE_VIGIE_R1 = 1u << 0, /* every barrier of the application becomes a full one */
++   RADV_XCLIPSE_VIGIE_R2 = 1u << 1, /* full barrier at the start and end of each rendering and before each dispatch */
++   RADV_XCLIPSE_VIGIE_R3 = 1u << 2, /* caches written back and invalidated at each command buffer's start and end */
++   RADV_XCLIPSE_VIGIE_R4 = 1u << 3, /* no fast clears */
++   RADV_XCLIPSE_VIGIE_R5 = 1u << 4, /* no primitive binning */
++   RADV_XCLIPSE_VIGIE_ALL = 0x1f,
++};
++
++struct radeon_winsys_bo;
++struct radv_device;
++struct radv_cmd_buffer;
++struct radv_image;
++
++struct radv_xclipse_vigie_res {
++   struct radeon_winsys_bo *dev_bo, *host_bo;
++   uint32_t w, h;
++   uint32_t lo_off, hi_off, l2_off, l4_off, va_off, vc_off;
++   uint32_t slot_bytes;
++};
++
++#define RADV_XCLIPSE_VIGIE_WIN    120  /* moving mean of the energy, in frames */
++#define RADV_XCLIPSE_VIGIE_ARMS   1024 /* arm of each recent present (ring) */
++#define RADV_XCLIPSE_VIGIE_QUADS  240
++#define RADV_XCLIPSE_VIGIE_ZOMBIE 8
++
++struct radv_xclipse_vigie {
++   mtx_t mtx;
++   uint8_t mode;
++   uint32_t remedy;        /* read without the lock by the command buffer code */
++   uint32_t present_count; /* presents so far; the present a recorded frame will get */
++
++   /* resources */
++   struct radv_xclipse_vigie_res res;
++   bool have_res;
++   uint32_t *host_map;
++   uint32_t groups; /* S6 workgroups of a frame */
++   struct radeon_winsys_bo *zombies[RADV_XCLIPSE_VIGIE_ZOMBIE];
++   unsigned nzombies;
++
++   /* readback */
++   uint32_t last_serial;
++   float ewin[RADV_XCLIPSE_VIGIE_WIN];
++   unsigned ewin_n, ewin_i;
++   double log_sum;
++   unsigned log_frames, log_events;
++   uint64_t log_next_ns;
++
++   /* controller */
++   uint32_t base;     /* remedies always on (debug.radv_xclipse_vigie_fix, or found) */
++   uint32_t test;     /* remedies of the running test, 0: none */
++   uint8_t step;      /* 0: all together, 1..5: each alone, in cost order */
++   bool confirming;
++   bool all_helped;
++   uint32_t t0;       /* first present of the test */
++   uint8_t arm[RADV_XCLIPSE_VIGIE_ARMS]; /* bit 0: remedy on, bit 1: dropped, bit 2: inside the test */
++   float qa[RADV_XCLIPSE_VIGIE_QUADS], qb[RADV_XCLIPSE_VIGIE_QUADS];
++   uint16_t na[RADV_XCLIPSE_VIGIE_QUADS], nb[RADV_XCLIPSE_VIGIE_QUADS];
++   float d[RADV_XCLIPSE_VIGIE_QUADS];
++   unsigned nd;       /* quads finalised */
++   unsigned maxq;     /* quads before "no effect" */
++   uint64_t next_try_ns;
++   uint32_t backoff_s;
++};
++
++void radv_xclipse_vigie_init(struct radv_device *device);
++void radv_xclipse_vigie_finish(struct radv_device *device);
++/* Present hook: reads the tiles back, runs the controller, sets the remedies of the next frame. */
++void radv_xclipse_vigie_frame(struct radv_device *device);
++/* The resources for a presented image of src_w x src_h; false when Vigie cannot run on it. */
++bool radv_xclipse_vigie_resources(struct radv_device *device, uint32_t src_w, uint32_t src_h,
++                                  struct radv_xclipse_vigie_res *res);
++/* Records the detector on an image about to be presented (meta/radv_meta_xclipse_vigie.c). */
++void radv_xclipse_vigie_detect(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image,
++                               const VkImageSubresourceRange *range, VkImageLayout layout);
++
++#define radv_xclipse_vigie_remedy(device) p_atomic_read(&(device)->xclipse_vigie.remedy)
++
++/* What a remedy adds to a barrier: wait for every stage, write back and invalidate every cache. */
++#define RADV_XCLIPSE_VIGIE_FULL_FLUSH                                                                           \
++   (AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_CS | AC_BARRIER_SYNC_AND_INV_CB |                     \
++    AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_INV_ICACHE | AC_BARRIER_INV_SMEM | AC_BARRIER_INV_VMEM |                 \
++    AC_BARRIER_INV_L2 | AC_BARRIER_WB_L2)
++
++#endif
+-- 
+2.43.0
+

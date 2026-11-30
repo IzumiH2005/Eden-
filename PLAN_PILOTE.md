@@ -104,7 +104,9 @@ nouvelle version.
 Chaque étape suit le même cycle : concevoir l'algorithme, le tester sur un banc d'essai, chercher ses réglages,
 puis seulement l'écrire dans le pilote, et le mesurer sur le téléphone.
 
-1. **Correction des clignotements dans le compilateur.** C'est simple, exact et utile à tous les jeux.
+1. **Correction des clignotements dans le compilateur.** C'est simple, exact et utile à tous les jeux. **Fait en
+   v9** (patch 0011), avec Vigie, la mesure du clignotement et la recherche du remède (patch 0012). Compilés, pas
+   encore testés sur le téléphone.
 2. **Mémorisation des commandes**, avec correction des valeurs par un shader. Elle réduit la part processeur du
    pilote.
 3. **Barrières inutiles** et fonctions du 540 laissées de côté (PBB, NGG culling, shading à taux variable). Ces

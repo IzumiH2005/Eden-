@@ -129,7 +129,7 @@ les compare à `vrslab.estimate` + `pick_thresh` sur 4 images, 3 valeurs de τ e
 
 Réglages et limites : [README du pilote, section 0 quater](../radv-xclipse-nova/README.md#0-quater-vrs-contenu-désactivé-par-défaut).
 
-## 2. Vigie, anti-clignotement (en cours, patch 0011 à écrire)
+## 2. Vigie, anti-clignotement (patch 0012 du pilote, v9)
 
 Un détecteur mesure le clignotement sur l'image présentée : une zone qui sort, sur une ou deux images, de ce que
 montrent l'image d'avant et l'image d'après, alors que ces deux images sont d'accord entre elles. Un contrôleur
@@ -137,8 +137,9 @@ essaie ensuite des remèdes qui ne changent pas un rendu correct, en alternant d
 garde le moins cher de ceux qui font baisser le clignotement mesuré et l'écrit dans le journal.
 
 Le détecteur est réglé sur le banc : 60 pannes visibles sur 60 détectées, 97 fausses alertes pour 100 images
-propres, qui ne gênent pas le contrôleur puisqu'il compare des périodes entières. Le contrôleur et le patch du
-pilote restent à faire.
+propres, qui ne gênent pas le contrôleur puisqu'il compare des périodes entières. La version GPU du détecteur
+(`vigieport.py`) en détecte 59 sur 60. Le contrôleur a été simulé (`vigiesim.py`, `vigiesim2.py`) puis écrit dans le
+pilote avec le détecteur : c'est le patch 0012 de la v9, compilé mais pas encore testé sur l'appareil.
 
 État détaillé, chiffres et suite : [VIGIE_A_FAIRE.md](VIGIE_A_FAIRE.md).
 
