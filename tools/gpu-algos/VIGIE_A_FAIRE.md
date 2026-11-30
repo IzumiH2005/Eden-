@@ -33,9 +33,9 @@ l'appareil ce qui corrige réellement.
 | `vigieana.py` | Seuils pic / masse sur les événements | fait |
 | `vigierec.py` | Canal de récurrence par tuile (abandonné, voir §4) | fait |
 | `vigieenergy.py` | Énergie de clignotement par image, images nécessaires par bras d'un test A/B | fait |
-| `vigieport.py` | Le détecteur découpé en étapes GPU (S1 à S6), formats du GPU (half float, sommes en virgule fixe), plus la partie hôte (événements, énergie) | écrit, **jamais exécuté jusqu'au bout** |
-| `vigiesim.py` | Simulation du contrôleur | **à écrire** |
-| patch `0011` du pilote | Détecteur GPU, remèdes, contrôleur | **à écrire** |
+| `vigieport.py` | Le détecteur découpé en étapes GPU (S1 à S6), formats du GPU (half float, sommes en virgule fixe), plus la partie hôte (événements, énergie) | **validé** (§4.1), résultat dans `resultats/port.txt` |
+| `vigiesim.py`, `vigiesim2.py` | Simulation du contrôleur : tests, déclenchement, recherche du remède | **fait** (§4.2), résultats dans `resultats/sim.txt` et `resultats/sim2.txt` |
+| patch `0012` du pilote | Détecteur GPU, remèdes, contrôleur | **à écrire**. Le numéro 0011 est pris par les positions invariantes (§4.0) |
 
 `cache/` n'est pas versionné. Le premier lancement rend la scène (quelques minutes), puis `vigiefeat.py` recrée le
 fichier d'événements.
@@ -116,7 +116,25 @@ Dans une scène calme, quelques secondes suffisent. Une scène pleine d'étincel
 
 ## 4. Reste à faire, dans l'ordre
 
-### 4.1 Valider `vigieport.py` (le détecteur tel que le GPU le calcule)
+### 4.0 Fait : positions invariantes (patch 0011)
+
+Le z-fighting est le clignotement que le détecteur voit le moins bien (`shimmer`, 0,79 d'énergie par panne) et
+qu'aucun remède du §4.3 ne peut corriger, puisqu'il naît à la compilation. Le patch 0011 le traite à la source : la
+position de sortie de chaque shader de sommets, d'évaluation de tessellation, de géométrie et de maillage est
+traitée comme invariante, et `nir_propagate_invariant` marque exactes toutes les opérations qui y mènent. Deux
+pipelines qui dessinent la même géométrie obtiennent alors la même profondeur au bit près. Propriété
+`debug.radv_xclipse_invpos` : `1` (défaut) actif, `0` coupé. Elle fait partie de la clé du compilateur, donc le cache
+de shaders suit le réglage. **Pas encore compilé** (voir §4.4).
+
+### 4.1 Fait : `vigieport.py` validé
+
+Résultat (`resultats/port.txt`, 201 s) : **59 pannes détectées sur 60** à pic > 0,05 (56 attendues), toutes les
+catégories à 100 % sauf `tear` (4/5). Énergies par panne : 1,00 pour `obj_black`, `obj_wrong` et `blocks`, 0,75
+`stale`, 0,74 `tear`, 5,75 `alt`, 1,41 `spike`, 0,27 `nan`, 0,79 `shimmer`. Énergie moyenne des séquences propres :
+0 à 0,033 par image, sauf `walk_fx` (étincelles) à 0,25. Les amas de tuiles n'ont pas fusionné trop d'événements : les
+tuiles de 8 px sont gardées. Le texte ci-dessous reste comme description de ce qui a été vérifié.
+
+#### Ce qui a été vérifié
 
 ```
 cd tools/gpu-algos && python3 vigieport.py      # 15 à 30 min, écrit cache/vigie_energy.pkl
@@ -138,7 +156,39 @@ Différences avec `vigielab` :
 
 Si les amas de tuiles fusionnent trop d'événements, essayer des tuiles de 4 px.
 
-### 4.2 Écrire `vigiesim.py` (le contrôleur, simulé)
+### 4.2 Fait : le contrôleur simulé
+
+**Premier essai** (`vigiesim.py`, `resultats/sim.txt`) :
+
+- le SPRT sur les signes décide vite (5 à 11 s) mais ne reconnaît un remède efficace que dans 24 à 42 % des cas à
+  λ = 1/30 : il ignore la taille des écarts ;
+- Wilcoxon reconnaît 52 à 94 % des remèdes efficaces à λ = 1/30, en 21 à 43 s ;
+- les deux se trompent rarement en sens inverse : 1,3 à 4,5 % de faux « remède efficace » ;
+- la recherche du remède avec le SPRT, telle que prévue, **échoue** : elle désigne le mauvais remède dans 63 à 84 %
+  des cas, parce que les erreurs des tests successifs s'accumulent.
+
+**Déclenchement** : moyenne glissante de E sur 120 images. Au seuil **0,10**, le déclencheur reste muet sur les
+scènes propres (0 %) et s'allume 12 à 30 % du temps avec une panne toutes les 30 images. La scène pleine d'étincelles
+(`walk_fx`) dépasse tous les seuils jusqu'à 0,2 : le contrôleur y lance des essais qui concluent « aucun effet »,
+puis l'attente doublée les espace. Seuil retenu : 0,10.
+
+**Second essai, retenu** (`vigiesim2.py`, `resultats/sim2.txt`) : Wilcoxon à chaque étape (regard toutes les 10
+quadruplets, au plus 120, soit 64 s), et un remède n'est gardé que si un second test indépendant le confirme.
+
+| Fond | Panne toutes les 8 images | toutes les 30 | toutes les 120 |
+|---|---|---|---|
+| walk | 100 %, 2,6 min | 90 %, 4,2 min | 27 % |
+| fast | 100 %, 2,6 min | 100 %, 3,3 min | 29 % |
+| walk_shake | 100 %, 2,7 min | 92 %, 4,3 min | 22 % |
+| walk_fx | 100 %, 2,8 min | 71 %, 2,7 min | 21 % |
+
+*Part des recherches qui aboutissent à la bonne conclusion (le bon remède, ou « hors du pilote » quand aucun
+n'agit), et temps médian. 6 remèdes, dont un seul ou aucun agit.*
+
+Un clignotement rare (toutes les 2 s) n'est presque jamais attribué en 64 s par test. Suite prévue : après « aucun
+effet », doubler la durée maximale du test en plus de l'attente.
+
+#### Le plan d'origine
 
 Données :
 
@@ -165,10 +215,10 @@ Mesures :
 - taux de faux « remède efficace » (λ = 0) ;
 - puissance selon λ (1/8, 1/30, 1/120), pour chaque fond (walk, fast, walk_shake, walk_fx).
 
-### 4.3 Patch 0011 du pilote
+### 4.3 Patch 0012 du pilote
 
-Source : `build-nova.sh` clone radv-xclipse v1.9.0 et applique `patches/*.patch`. Le patch 0011 se fait par-dessus
-0010. Le modèle à suivre est le VRS contenu : `src/amd/vulkan/meta/radv_meta_xclipse_cvrs.c` et
+Source : `build-nova.sh` clone radv-xclipse v1.9.0 et applique `patches/*.patch`. Le patch se fait par-dessus
+0011. Le contrôleur suit le second essai du §4.2 (Wilcoxon, confirmation, seuil 0,10). Le modèle à suivre est le VRS contenu : `src/amd/vulkan/meta/radv_meta_xclipse_cvrs.c` et
 `radv_xclipse_vrs.h`. On y retrouve les shaders NIR, les images internes, la régulation par le temps d'image et la
 lecture des propriétés.
 
@@ -262,12 +312,13 @@ aucun remède n'agit : cause hors du pilote
 
 1. Écrire `vigieshader.py` : portage numpy des shaders NIR écrits, comparé à `vigieport.py`, comme `shaderport.py`
    pour le VRS.
-2. Compiler :
+2. Compiler. **Bloqué dans la session du 30 novembre 2026** : le téléchargement du NDK Android et de glslang a été
+   refusé par les règles de sécurité de la session. Il faut l'autorisation de l'utilisateur, ou compiler ailleurs :
    ```
    sh build-nova.sh <ndk> <radv-src>
    ```
 3. Documenter : section Vigie de ce README, section du README du pilote.
-4. Commiter et pousser sur `ccr-a434b86a-0olmit`.
+4. Commiter et pousser sur la branche de travail de la session.
 
 ## 5. Limites
 

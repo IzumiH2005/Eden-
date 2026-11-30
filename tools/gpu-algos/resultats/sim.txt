@@ -1,0 +1,33 @@
+Power and decision time (seconds at 60 fps): share decided "effective", undecided, median time
+walk       lam 1/8    works    SPRT   98% eff   0% undec   5.3s   Wilcoxon  100% eff  10.7s
+walk       lam 1/30   works    SPRT   28% eff   0% undec   9.1s   Wilcoxon   74% eff  26.7s
+walk       lam 1/120  works    SPRT    6% eff   0% undec   6.9s   Wilcoxon    8% eff  42.7s
+walk       lam 0      useless  SPRT false "effective"  3.7% (  5.9s)   Wilcoxon  3.2%
+walk       lam 1/30   useless  SPRT false "effective"  2.8% (  5.9s)   Wilcoxon  2.5%
+fast       lam 1/8    works    SPRT  100% eff   0% undec   5.3s   Wilcoxon  100% eff   5.3s
+fast       lam 1/30   works    SPRT   42% eff   0% undec  11.5s   Wilcoxon   94% eff  21.3s
+fast       lam 1/120  works    SPRT    9% eff   0% undec   7.5s   Wilcoxon   17% eff  42.7s
+fast       lam 0      useless  SPRT false "effective"  2.8% (  5.9s)   Wilcoxon  1.5%
+fast       lam 1/30   useless  SPRT false "effective"  3.7% (  5.9s)   Wilcoxon  2.3%
+walk_shake lam 1/8    works    SPRT   99% eff   0% undec   5.3s   Wilcoxon  100% eff  10.7s
+walk_shake lam 1/30   works    SPRT   33% eff   0% undec  10.1s   Wilcoxon   80% eff  26.7s
+walk_shake lam 1/120  works    SPRT    8% eff   0% undec   6.9s   Wilcoxon    9% eff  42.7s
+walk_shake lam 0      useless  SPRT false "effective"  3.2% (  5.9s)   Wilcoxon  3.0%
+walk_shake lam 1/30   useless  SPRT false "effective"  4.5% (  5.3s)   Wilcoxon  2.2%
+walk_fx    lam 1/8    works    SPRT   94% eff   0% undec   6.9s   Wilcoxon  100% eff  10.7s
+walk_fx    lam 1/30   works    SPRT   24% eff   0% undec   9.1s   Wilcoxon   52% eff  42.7s
+walk_fx    lam 1/120  works    SPRT    6% eff   0% undec   5.9s   Wilcoxon    4% eff  42.7s
+walk_fx    lam 0      useless  SPRT false "effective"  2.2% (  5.9s)   Wilcoxon  1.3%
+walk_fx    lam 1/30   useless  SPRT false "effective"  2.7% (  5.9s)   Wilcoxon  1.8%
+
+Trigger: share of time the 2 s moving mean of E is above the threshold
+threshold 0.05  walk 0 4%  walk 1/120 20%  walk 1/30 63%  fast 0 0%  fast 1/120 10%  fast 1/30 43%  walk_shake 0 8%  walk_shake 1/120 30%  walk_shake 1/30 75%  walk_fx 0 100%  walk_fx 1/120 100%  walk_fx 1/30 100%
+threshold 0.10  walk 0 0%  walk 1/120 2%  walk 1/30 23%  fast 0 0%  fast 1/120 1%  fast 1/30 12%  walk_shake 0 0%  walk_shake 1/120 4%  walk_shake 1/30 30%  walk_fx 0 100%  walk_fx 1/120 100%  walk_fx 1/30 100%
+threshold 0.20  walk 0 0%  walk 1/120 0%  walk 1/30 1%  fast 0 0%  fast 1/120 0%  fast 1/30 1%  walk_shake 0 0%  walk_shake 1/120 0%  walk_shake 1/30 1%  walk_fx 0 100%  walk_fx 1/120 100%  walk_fx 1/30 100%
+threshold 0.35  walk 0 0%  walk 1/120 0%  walk 1/30 0%  fast 0 0%  fast 1/120 0%  fast 1/30 0%  walk_shake 0 0%  walk_shake 1/120 0%  walk_shake 1/30 0%  walk_fx 0 0%  walk_fx 1/120 1%  walk_fx 1/30 17%
+
+Remedy search (6 remedies, a random one or none is the real fix)
+walk     lam 1/30   right  22%  "outside the driver" right  15%  wrong  63%  median  11.7s
+walk     lam 1/120  right   4%  "outside the driver" right  14%  wrong  82%  median   7.5s
+walk_fx  lam 1/30   right  13%  "outside the driver" right  14%  wrong  73%  median  10.7s
+walk_fx  lam 1/120  right   4%  "outside the driver" right  12%  wrong  84%  median   6.9s

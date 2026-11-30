@@ -208,6 +208,23 @@ de compression, un léger coût même quand la carte ne sert pas. **Pas testé s
 ignorait les taux de la profondeur, l'image resterait normale avec l'analyse en plus ; si l'image se dégrade ou
 plante, revenir à `off`.
 
+## 0 quinquies. Positions identiques dans tous les pipelines (actif par défaut, v9)
+
+Un jeu, une couche de traduction ou un émulateur dessine souvent la même géométrie deux fois, avec deux pipelines
+différents : une passe de profondeur puis la couleur, plusieurs cascades d'ombres, des décalcomanies. Si le shader ne
+déclare pas sa position invariante, le compilateur peut fusionner une multiplication et une addition (FMA) dans un
+pipeline et pas dans l'autre. Les deux profondeurs diffèrent alors de quelques bits, et surfaces, ombres et
+décalcomanies clignotent (z-fighting).
+
+Nova traite la position de sortie de chaque shader de sommets, de tessellation, de géométrie et de maillage comme
+invariante : toutes les opérations qui y mènent sont calculées sans fusion, de la même façon dans tous les
+pipelines. Seul le calcul de la position perd cette optimisation, pas les couleurs. C'est la version pilote du
+correctif 0009 de Peanuts Nova, valable pour tous les jeux et tous les émulateurs.
+
+`debug.radv_xclipse_invpos` : `1` (défaut) actif, `0` coupé. Le réglage fait partie de la clé du compilateur : le
+premier lancement après un changement recompile les shaders. Dans le journal : `[ARM] invpos=1`. **Pas encore
+compilé ni testé sur un vrai Xclipse.**
+
 ## 1. Mesurer d'abord : qui limite les FPS ?
 
 Un pilote ne peut accélérer que le travail du GPU. Si l'émulateur attend le **processeur**
@@ -325,6 +342,7 @@ que les autres leviers sont déjà utilisés, ou hors de portée d'un pilote Vul
 | Alimentation du GPU | coupée à chaque pause | maintenue tant que le jeu tourne (section 0 bis), active |
 | Shading adaptatif | — | `debug.radv_xclipse_vrs` auto / 2x1 / 2x2, désactivé par défaut (section 0 ter) |
 | VRS contenu | — | `debug.radv_xclipse_vrs` content / content-auto, désactivé par défaut (section 0 quater) |
+| Positions invariantes | — | `debug.radv_xclipse_invpos`, actif (section 0 quinquies, v9) |
 
 La compilation seule réduit le coût CPU du pilote (enregistrement des commandes, compilation
 des shaders par ACO, donc un peu moins de saccades) : quelques pourcents du temps passé dans le

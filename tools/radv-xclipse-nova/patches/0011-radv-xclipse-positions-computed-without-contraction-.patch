@@ -1,0 +1,123 @@
+From 248f378f2750229b7a17330c33fc84f2cca86572 Mon Sep 17 00:00:00 2001
+From: nova <nova@localhost>
+Date: Mon, 30 Nov 2026 12:55:55 +0000
+Subject: [PATCH] radv/xclipse: positions computed without contraction in every
+ pipeline (radv_xclipse_invpos)
+
+Z-fighting between passes: an application, a translation layer or an
+emulator often draws the same geometry twice through different
+pipelines (depth prepass then colour, shadow cascades, decals). Unless
+the shaders declare the position invariant, the compiler may fuse a
+multiply and an add into an FMA in one pipeline and not in the other,
+and the two depths differ in their last bits: surfaces, shadows and
+decals flicker.
+
+The position output of every vertex, tessellation evaluation, geometry
+and mesh shader is now treated as invariant, so nir_propagate_invariant
+marks exact every ALU instruction that feeds it, in every pipeline.
+Only the position chain loses contraction.
+
+debug.radv_xclipse_invpos (RADV_XCLIPSE_INVPOS): 1 (default) on, 0 off.
+The setting is part of the compiler key, so the shader cache follows it.
+---
+ src/amd/vulkan/radv_device.c          |  1 +
+ src/amd/vulkan/radv_physical_device.c | 17 +++++++++++++++++
+ src/amd/vulkan/radv_physical_device.h |  3 +++
+ src/amd/vulkan/radv_shader.c          | 12 ++++++++++++
+ src/amd/vulkan/radv_shader.h          |  3 ++-
+ 5 files changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+index b068842..c79b17b 100644
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -1440,6 +1440,7 @@ radv_device_init_compiler_info(struct radv_device *device)
+             .enable_mrt_output_nan_fixup =
+                pdev->drirc.debug.enable_mrt_output_nan_fixup || pdev->xclipse_nan_fixup >= 2,
+             .xclipse_nanfix = pdev->xclipse_nan_fixup >= 1,
++            .xclipse_invpos = pdev->xclipse_invariant_pos,
+             .emulate_rt = radv_emulate_rt(pdev),
+             .split_fma = pdev->drirc.debug.split_fma,
+             .ssbo_non_uniform = pdev->drirc.debug.ssbo_non_uniform,
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index d4e1b26..0db9df2 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -3217,6 +3217,23 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+ #endif
+    }
+ 
++   /* Z-fighting between passes: an application, a translation layer or an emulator often draws the
++    * same geometry twice through different pipelines (depth prepass then colour, shadow cascades,
++    * decals, the same mesh in two render passes). Unless the shaders declare the position
++    * invariant, the compiler may fuse a multiply and an add into an FMA in one pipeline and not in
++    * the other, and the two depths then differ in their last bits: surfaces, shadows and decals
++    * flicker. Marking every operation that leads to the position exact gives the same rounding in
++    * every pipeline. Only the position chain loses contraction; colours and everything else keep
++    * it. */
++   pdev->xclipse_invariant_pos = 0;
++   if (pdev->info.gfx11_shader_core) {
++      pdev->xclipse_invariant_pos = radv_xclipse_int("RADV_XCLIPSE_INVPOS", "radv_xclipse_invpos", 1) != 0;
++#if DETECT_OS_ANDROID
++      AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[ARM] invpos=%d (%s)", pdev->xclipse_invariant_pos,
++                      pdev->xclipse_invariant_pos ? "positions computed without contraction" : "off");
++#endif
++   }
++
+    const char *name = ac_get_gpu_display_name(&pdev->info);
+    snprintf(pdev->name, sizeof(pdev->name), "AMD RADV %s%s", name, radv_get_compiler_string(pdev));
+    snprintf(pdev->marketing_name, sizeof(pdev->name), "%s (RADV %s%s)", pdev->info.marketing_name, name,
+diff --git a/src/amd/vulkan/radv_physical_device.h b/src/amd/vulkan/radv_physical_device.h
+index 0abe97b..ad03c7a 100644
+--- a/src/amd/vulkan/radv_physical_device.h
++++ b/src/amd/vulkan/radv_physical_device.h
+@@ -177,6 +177,9 @@ struct radv_physical_device {
+    /* Xclipse: NaN written by a pixel shader becomes 0 at the colour export (radv_xclipse_nanfix):
+     * 0 off, 1 half-float targets (16-bit, 11/10-bit), 2 every float target. */
+    uint8_t xclipse_nan_fixup;
++   /* Xclipse: every pre-rasterisation stage computes its position output without contraction
++    * (radv_xclipse_invpos), so that two pipelines drawing the same geometry get the same depth. */
++   uint8_t xclipse_invariant_pos;
+ 
+    VkPhysicalDeviceMemoryProperties memory_properties;
+    enum radeon_bo_domain memory_domains[VK_MAX_MEMORY_TYPES];
+diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+index 15d8b3a..53eed01 100644
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -692,6 +692,18 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct
+ 
+       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+ 
++      /* Xclipse (radv_xclipse_invpos): the position of every pre-rasterisation stage is invariant,
++       * as if the shader had declared it so; nir_propagate_invariant then marks exact every ALU
++       * instruction that feeds it. */
++      if (compiler_info->key.xclipse_invpos && !is_internal &&
++          (nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_TESS_EVAL ||
++           nir->info.stage == MESA_SHADER_GEOMETRY || nir->info.stage == MESA_SHADER_MESH)) {
++         nir_foreach_shader_out_variable (var, nir) {
++            if (var->data.location == VARYING_SLOT_POS)
++               var->data.invariant = true;
++         }
++      }
++
+       NIR_PASS(_, nir, nir_propagate_invariant, true);
+ 
+       nir_gather_clip_cull_distance_sizes_from_vars(nir);
+diff --git a/src/amd/vulkan/radv_shader.h b/src/amd/vulkan/radv_shader.h
+index 4572523..df6ad92 100644
+--- a/src/amd/vulkan/radv_shader.h
++++ b/src/amd/vulkan/radv_shader.h
+@@ -614,7 +614,8 @@ struct radv_compiler_info {
+       uint32_t nir_debug_info : 1;
+       uint32_t use_elf : 1;
+       uint32_t xclipse_nanfix : 1;
+-      uint32_t padding : 23;
++      uint32_t xclipse_invpos : 1;
++      uint32_t padding : 22;
+ 
+       int32_t force_aniso;
+ 
+-- 
+2.43.0
+

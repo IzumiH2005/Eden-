@@ -1,0 +1,25 @@
+Remedy search v2: signed-rank test at every step (looks every 10 quads, up to 120 = 64 s), kept remedy confirmed
+walk       lam 1/8    confirm False  right  96%  median 149.3s  90% 336.0s
+walk       lam 1/8    confirm True   right 100%  median 157.3s  90% 346.7s
+walk       lam 1/30   confirm False  right  85%  median 152.0s  90% 400.0s
+walk       lam 1/30   confirm True   right  90%  median 253.3s  90% 448.0s
+walk       lam 1/120  confirm False  right  25%  median  64.0s  90% 394.7s
+walk       lam 1/120  confirm True   right  27%  median  64.0s  90% 394.7s
+fast       lam 1/8    confirm False  right  94%  median 144.0s  90% 336.0s
+fast       lam 1/8    confirm True   right 100%  median 154.7s  90% 346.7s
+fast       lam 1/30   confirm False  right  96%  median 170.7s  90% 357.3s
+fast       lam 1/30   confirm True   right 100%  median 197.3s  90% 384.0s
+fast       lam 1/120  confirm False  right  28%  median  64.0s  90% 410.7s
+fast       lam 1/120  confirm True   right  29%  median  64.0s  90% 426.7s
+walk_shake lam 1/8    confirm False  right  95%  median 144.0s  90% 336.0s
+walk_shake lam 1/8    confirm True   right 100%  median 160.0s  90% 346.7s
+walk_shake lam 1/30   confirm False  right  91%  median 176.0s  90% 394.7s
+walk_shake lam 1/30   confirm True   right  92%  median 256.0s  90% 437.3s
+walk_shake lam 1/120  confirm False  right  21%  median  64.0s  90%  64.0s
+walk_shake lam 1/120  confirm True   right  22%  median  64.0s  90%  64.0s
+walk_fx    lam 1/8    confirm False  right  96%  median 149.3s  90% 336.0s
+walk_fx    lam 1/8    confirm True   right 100%  median 165.3s  90% 352.0s
+walk_fx    lam 1/30   confirm False  right  66%  median  85.3s  90% 410.7s
+walk_fx    lam 1/30   confirm True   right  71%  median 162.7s  90% 453.3s
+walk_fx    lam 1/120  confirm False  right  20%  median  64.0s  90%  64.0s
+walk_fx    lam 1/120  confirm True   right  21%  median  64.0s  90%  64.0s

@@ -1,0 +1,14 @@
+clean pan        events/100    5.6  E mean 0.000 std 0.002
+clean walk       events/100   52.8  E mean 0.023 std 0.068
+clean strafe     events/100    6.9  E mean 0.000 std 0.002
+clean fast       events/100   41.7  E mean 0.008 std 0.016
+clean cut        events/100   26.4  E mean 0.018 std 0.118
+clean walk_jit   events/100   54.2  E mean 0.022 std 0.066
+clean fast_jit   events/100   23.6  E mean 0.005 std 0.012
+clean walk_shake events/100  112.5  E mean 0.033 std 0.062
+clean walk_dup   events/100   26.4  E mean 0.012 std 0.049
+clean walk_fx    events/100  311.1  E mean 0.252 std 0.210
+detect 59/60   obj_black 6/6 obj_wrong 5/5 blocks 4/4 stale 4/4 tear 4/5 alt 7/7 spike 9/9 nan 11/11 shimmer 9/9
+E per glitch  obj_black 1.00 obj_wrong 1.01 blocks 1.00 stale 0.75 tear 0.74 alt 5.75 spike 1.41 nan 0.27 shimmer 0.79
+E outside glitches in faulty runs: mean 0.013
+201s
