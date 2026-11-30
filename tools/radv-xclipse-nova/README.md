@@ -7,7 +7,7 @@ Build de [radv-xclipse](https://github.com/JimVulkan/radv-xclipse) **v1.9.0** (J
 > Ne fonctionne que sur un processeur Armv9.2 comme celui de l'Exynos 1580. Pour tout autre
 > téléphone, utiliser le build d'origine de radv-xclipse.
 
-Nova corrige trois défauts de rendu de radv-xclipse (actifs par défaut, tous jeux et tous
+Nova corrige quatre défauts de rendu de radv-xclipse (actifs par défaut, tous jeux et tous
 émulateurs, section 0) et est compilé plus agressivement. Le **profil Nova**
 (`debug.radv_xclipse_nova`, désactivé par défaut) active en plus les fonctions du Xclipse 540
 que radv-xclipse laisse de côté.
@@ -19,6 +19,7 @@ que radv-xclipse laisse de côté.
 | Écritures du processeur pas encore visibles du GPU | flashes d'une image, particules, foules ou objets qui clignotent | `debug.radv_xclipse_hostsync` |
 | Blending double source perdu dans les shaders compilés en morceaux | objets transparents ou invisibles, couleurs et reflets anormaux | aucun |
 | Textures BC4-BC7 émulées que le jeu modifie lui-même | textures figées, fausses ou corrompues | `debug.radv_xclipse_bc_alias_all` |
+| Pixels NaN (valeur « pas un nombre ») nés de la traduction des shaders | carrés noirs ou blancs qui grossissent et clignotent, flashes noirs de tout l'écran | `debug.radv_xclipse_nanfix` |
 
 ### Écritures du processeur
 
@@ -59,8 +60,38 @@ copie décodée, ou ne l'atteignait jamais. Nova :
 `debug.radv_xclipse_bc_alias_all 1` remet le partage partout (moins de mémoire, ancien
 comportement).
 
+### Pixels NaN
+
+Un shader Maxwell traduit vers un autre jeu d'instructions n'arrondit pas exactement comme
+l'original (racines et inverses de valeurs limites, multiplications « 0 × ∞ », FMA fusionnées ou
+non) : un pixel peut sortir NaN là où la console écrivait un nombre. Un NaN ne s'efface jamais :
+le blending, les réductions du bloom, les flous et l'historique du TAA le recopient sur ses
+voisins à chaque image (carrés noirs qui grossissent et clignotent). Si le NaN tombe dans la
+luminosité moyenne de l'image (exposition automatique), c'est tout l'écran qui flashe en noir.
+Nova remplace NaN par 0 au moment où le shader écrit la couleur : le NaN s'arrête au pixel qui
+l'a produit.
+
+- Cibles flottantes 16 bits et 11/10 bits (couleur de la scène, bloom, TAA) : toujours nettoyées.
+  Aucune donnée ne survit comme suite de bits à une conversion 32 → 16 bits, donc rien de
+  légitime n'est perdu.
+- Cibles 32 bits : un jeu peut y ranger des entiers déguisés en flottants (`uintBitsToFloat`, et
+  `-1` y est un NaN). Le pilote regarde donc, à la compilation, d'où vient chaque valeur écrite :
+  seules celles calculées par des opérations flottantes (suivies à travers copies, vecteurs,
+  sélections et branches) sont nettoyées ; une lecture de mémoire, une texture ou un entier
+  restent intacts, bit pour bit.
+
+Coût : deux instructions par canal nettoyé, au moment de l'écriture, rien ailleurs.
+
+`debug.radv_xclipse_nanfix` : `1` (défaut) comme ci-dessus, `2` toutes les cibles flottantes
+sans exception, `0` coupé.
+
+Ce nettoyage existait dans RADV mais ne marchait qu'à moitié, deux erreurs corrigées par Nova :
+la liste des cibles à nettoyer était réduite à la première seule (un `&&` à la place d'un
+masque), et les fins de shader compilées à part (bibliothèques de pipeline, que Peanuts utilise,
+*shader objects*, blending dynamique) ne recevaient jamais la liste.
+
 Vérifier dans le journal : `adb shell setprop debug.radv_xclipse_log 1`, relancer le jeu, puis
-`adb logcat -s RADV_ARM RADV_KILL`. On doit voir `[ARM] hostsync=2 membarrier=private expedited`,
+`adb logcat -s RADV_ARM RADV_KILL`. On doit voir `[ARM] hostsync=2 membarrier=private expedited`, `[ARM] nanfix=1`,
 et une ligne `[BCREDECODE]` chaque fois qu'une texture BC écrite par le jeu est décodée à
 nouveau.
 
@@ -177,7 +208,7 @@ que les autres leviers sont déjà utilisés, ou hors de portée d'un pilote Vul
 | Optimisation à l'édition de liens (LTO) | non | non : Mesa la refuse explicitement (« Building Mesa with LTO is not supported ») |
 | Processeur ciblé | `-march=armv8.2-a`, générique, tous les Exynos | `-mcpu=cortex-a720+nosve` : instructions et ordonnancement A720/A520, sans vectorisation SVE (aucun gain pour ce code, et un risque de plantage si le noyau ne l'expose pas) |
 | Profil Nova | — | `debug.radv_xclipse_nova` 1 / 2, désactivé par défaut |
-| Corrections de rendu | — | écritures du processeur, blending double source, textures BC écrites par le jeu (section 0), actives |
+| Corrections de rendu | — | écritures du processeur, blending double source, textures BC écrites par le jeu, pixels NaN (section 0), actives |
 
 La compilation seule réduit le coût CPU du pilote (enregistrement des commandes, compilation
 des shaders par ACO, donc un peu moins de saccades) : quelques pourcents du temps passé dans le

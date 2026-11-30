@@ -62,7 +62,7 @@ ninja -C "$BUILD" src/amd/vulkan/libvulkan_radeon.so
 
 MESA="$(cat "$SRC/VERSION")"
 NOVA_NAME="RADV Xclipse Nova (Mesa $MESA, Exynos 1580)" \
-NOVA_DESCRIPTION="radv-xclipse v1.9.0 for the Exynos 1580 / Xclipse 540 (Galaxy A56): -O3, Cortex-A720, rendering fixes (host write ordering, dual-source epilogs, BC texel views), opt-in Nova profile (debug.radv_xclipse_nova)." \
+NOVA_DESCRIPTION="radv-xclipse v1.9.0 for the Exynos 1580 / Xclipse 540 (Galaxy A56): -O3, Cortex-A720, rendering fixes (host write ordering, dual-source epilogs, BC texel views, NaN at the colour export), opt-in Nova profile (debug.radv_xclipse_nova)." \
 NOVA_AUTHOR="JimVulkan (radv-xclipse), EdEn.claude (Nova build)" \
 NOVA_ZIP_PREFIX="radv-xclipse-nova-a56" \
 python3 "$SRC/android/package.py" "$BUILD/vulkan.radeon.so" "$HERE/dist"

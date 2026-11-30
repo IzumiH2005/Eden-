@@ -1,0 +1,419 @@
+From 69971e52b815a72b19d051c98d2586929d71773a Mon Sep 17 00:00:00 2001
+From: nova <nova@localhost>
+Date: Mon, 30 Nov 2026 06:19:51 +0000
+Subject: [PATCH] radv/xclipse: stop NaN at the colour export
+ (radv_xclipse_nanfix)
+
+A Maxwell shader translated to another ISA does not round exactly like the
+original, so a pixel can come out NaN where the console wrote a number.
+Blending, bloom, blurs and TAA history spread it every frame: black squares
+that grow and blink. Replace NaN by 0 where colour is exported.
+
+debug.radv_xclipse_nanfix (RADV_XCLIPSE_NANFIX): 0 off, 1 (default) every
+16-bit and 11/10-bit float target plus, on 32-bit float targets, the values
+the shader computed with float arithmetic (provenance followed through moves,
+vectors, selects and phis; loads, texels and integers written as float keep
+their bits), 2 every float target.
+
+Two existing bugs made the upstream fixup half-working:
+- radv_postprocess_nir collapsed the per-MRT mask to a bool (&&), so only
+  MRT0 was ever fixed in monolithic shaders;
+- radv_create_ps_epilog filled the ACO options without graphics state, so a
+  separately compiled epilog (GPL fast link, shader objects, dynamic colour
+  state) never applied the mask.
+
+The ACO epilog also handles FLOAT16 colours and FP16_ABGR exports. With an
+epilog, the main part cleans its computed float outputs, where their origin
+is still visible.
+---
+ src/amd/common/nir/ac_nir.h                   |  6 ++
+ src/amd/common/nir/ac_nir_lower_ps_late.c     | 79 +++++++++++++++++--
+ .../aco_select_ps_epilog.cpp                  | 19 +++--
+ src/amd/vulkan/radv_device.c                  |  4 +-
+ src/amd/vulkan/radv_physical_device.c         | 41 ++++++++++
+ src/amd/vulkan/radv_physical_device.h         |  4 +
+ src/amd/vulkan/radv_pipeline.c                |  8 +-
+ src/amd/vulkan/radv_pipeline_graphics.c       | 22 +++++-
+ src/amd/vulkan/radv_shader.c                  |  3 +
+ src/amd/vulkan/radv_shader.h                  |  7 +-
+ 10 files changed, 175 insertions(+), 18 deletions(-)
+
+diff --git a/src/amd/common/nir/ac_nir.h b/src/amd/common/nir/ac_nir.h
+index 4a27933..a27b2a5 100644
+--- a/src/amd/common/nir/ac_nir.h
++++ b/src/amd/common/nir/ac_nir.h
+@@ -424,6 +424,12 @@ typedef struct {
+ 
+    /* Vulkan only */
+    unsigned enable_mrt_output_nan_fixup;
++   /* Per-MRT mask: NaN becomes 0 only in values made by float arithmetic (never an integer bit
++    * pattern written through a float output), for 32-bit float targets. */
++   unsigned nan_fixup_arith;
++   /* With no_color_export (separate epilog, target formats unknown): the same on every float
++    * colour output of the main part. */
++   bool nan_fixup_arith_outputs;
+    bool no_color_export;
+    bool no_depth_export;
+ } ac_nir_lower_ps_late_options;
+diff --git a/src/amd/common/nir/ac_nir_lower_ps_late.c b/src/amd/common/nir/ac_nir_lower_ps_late.c
+index 78212f7..a26eb1f 100644
+--- a/src/amd/common/nir/ac_nir_lower_ps_late.c
++++ b/src/amd/common/nir/ac_nir_lower_ps_late.c
+@@ -113,6 +113,53 @@ lower_ps_load_barycentric_centroid(nir_builder *b, nir_intrinsic_instr *intrin,
+    return true;
+ }
+ 
++/* True if the value comes out of float arithmetic, possibly through moves, vectors, selects and
++ * phis. Such a value never carries an integer bit pattern, so its NaN can become 0 in any float
++ * target. Loads, constants, interpolated inputs, texture fetches and integer ops say no: a copy or
++ * a packed value (uintBitsToFloat(-1) is a NaN pattern) must keep its bits. `budget` bounds the
++ * walk; running out answers no. */
++static bool
++is_float_arith(nir_scalar s, unsigned *budget)
++{
++   if (!*budget)
++      return false;
++   (*budget)--;
++
++   s = nir_scalar_chase_movs(s);
++   nir_instr *instr = nir_def_instr(s.def);
++
++   if (instr->type == nir_instr_type_alu) {
++      const nir_op op = nir_def_as_alu(s.def)->op;
++      switch (op) {
++      case nir_op_bcsel:
++      case nir_op_fcsel:
++      case nir_op_fcsel_gt:
++      case nir_op_fcsel_ge:
++         /* Selects keep the bits of what they pick. */
++         return is_float_arith(nir_scalar_chase_alu_src(s, 1), budget) &&
++                is_float_arith(nir_scalar_chase_alu_src(s, 2), budget);
++      default:
++         return nir_alu_type_get_base_type(nir_op_infos[op].output_type) == nir_type_float;
++      }
++   }
++
++   if (instr->type == nir_instr_type_phi) {
++      nir_foreach_phi_src (src, nir_instr_as_phi(instr)) {
++         if (!is_float_arith(nir_get_scalar(src->src.ssa, s.comp), budget))
++            return false;
++      }
++      return true;
++   }
++
++   return false;
++}
++
++static nir_def *
++nan_to_zero(nir_builder *b, nir_def *x)
++{
++   return nir_bcsel(b, nir_fisnan(b, x), nir_imm_floatN_t(b, 0, x->bit_size), x);
++}
++
+ static bool
+ gather_ps_store_output(nir_builder *b, nir_intrinsic_instr *intrin, lower_ps_state *s)
+ {
+@@ -124,6 +171,25 @@ gather_ps_store_output(nir_builder *b, nir_intrinsic_instr *intrin, lower_ps_sta
+ 
+    b->cursor = nir_before_instr(&intrin->instr);
+ 
++   /* Separate epilog: clean NaN made by float arithmetic here, where its origin is visible. */
++   if (color_index >= 0 && s->options->no_color_export && s->options->nan_fixup_arith_outputs &&
++       nir_alu_type_get_base_type(nir_intrinsic_src_type(intrin)) == nir_type_float) {
++      nir_def *chans[NIR_MAX_VEC_COMPONENTS];
++      bool changed = false;
++      for (unsigned c = 0; c < store_val->num_components; c++) {
++         unsigned budget = 16;
++         chans[c] = nir_channel(b, store_val, c);
++         if ((write_mask & BITFIELD_BIT(c)) && is_float_arith(nir_get_scalar(store_val, c), &budget)) {
++            chans[c] = nan_to_zero(b, chans[c]);
++            changed = true;
++         }
++      }
++      if (changed) {
++         store_val = nir_vec(b, chans, store_val->num_components);
++         nir_src_rewrite(&intrin->src[0], store_val);
++      }
++   }
++
+    u_foreach_bit (i, write_mask) {
+       nir_def *chan = nir_channel(b, store_val, i);
+       unsigned comp = component + i;
+@@ -356,6 +422,7 @@ emit_ps_color_export(nir_builder *b, lower_ps_state *s, unsigned output_index, u
+    bool is_int10 = s->options->color_is_int10 & BITFIELD_BIT(mrt_index);
+    bool enable_mrt_output_nan_fixup =
+       s->options->enable_mrt_output_nan_fixup & BITFIELD_BIT(mrt_index);
++   bool nan_fixup_arith = s->options->nan_fixup_arith & BITFIELD_BIT(mrt_index);
+ 
+    nir_def *undef = nir_undef(b, 1, 32);
+    nir_def *outputs[4] = {undef, undef, undef, undef};
+@@ -369,13 +436,13 @@ emit_ps_color_export(nir_builder *b, lower_ps_state *s, unsigned output_index, u
+    nir_def *data[4];
+    memcpy(data, s->color[output_index], sizeof(data));
+ 
+-   /* Replace NaN by zero (for 32-bit float formats) to fix game bugs if requested. */
+-   if (enable_mrt_output_nan_fixup && type == nir_type_float32) {
++   /* Replace NaN by zero (the driver picks the float formats) to fix game bugs if requested.
++    * 16-bit outputs too: mediump colour exports keep the shader's NaN as well. */
++   if ((enable_mrt_output_nan_fixup || nan_fixup_arith) && base_type == nir_type_float) {
+       for (int i = 0; i < 4; i++) {
+-         if (data[i]) {
+-            nir_def *isnan = nir_fisnan(b, data[i]);
+-            data[i] = nir_bcsel(b, isnan, nir_imm_float(b, 0), data[i]);
+-         }
++         unsigned budget = 16;
++         if (data[i] && (enable_mrt_output_nan_fixup || is_float_arith(nir_get_scalar(data[i], 0), &budget)))
++            data[i] = nan_to_zero(b, data[i]);
+       }
+    }
+ 
+diff --git a/src/amd/compiler/instruction_selection/aco_select_ps_epilog.cpp b/src/amd/compiler/instruction_selection/aco_select_ps_epilog.cpp
+index 65de03c..cd42f55 100644
+--- a/src/amd/compiler/instruction_selection/aco_select_ps_epilog.cpp
++++ b/src/amd/compiler/instruction_selection/aco_select_ps_epilog.cpp
+@@ -106,16 +106,23 @@ export_fs_mrt_color(isel_context* ctx, const struct aco_ps_epilog_info* info, Te
+    bool is_int10 = (info->color_is_int10 >> slot) & 1;
+    bool enable_mrt_output_nan_fixup = (ctx->options->enable_mrt_output_nan_fixup >> slot) & 1;
+ 
+-   /* Replace NaN by zero (only 32-bit) to fix game bugs if requested. */
+-   if (enable_mrt_output_nan_fixup && !is_16bit &&
++   /* Replace NaN by zero to fix game bugs if requested (x == x is false only for NaN). */
++   if (enable_mrt_output_nan_fixup && (!is_16bit || color_type == ACO_TYPE_FLOAT16) &&
+        (col_format == V_028714_SPI_SHADER_32_R || col_format == V_028714_SPI_SHADER_32_GR ||
+         col_format == V_028714_SPI_SHADER_32_AR || col_format == V_028714_SPI_SHADER_32_ABGR ||
+         col_format == V_028714_SPI_SHADER_FP16_ABGR)) {
+       for (unsigned i = 0; i < 4; i++) {
+-         Temp is_not_nan =
+-            bld.vopc(aco_opcode::v_cmp_eq_f32, bld.def(bld.lm), values[i], values[i]);
+-         values[i] = bld.vop2(aco_opcode::v_cndmask_b32, bld.def(v1), Operand::zero(), values[i],
+-                              is_not_nan);
++         if (is_16bit) {
++            Temp is_not_nan =
++               bld.vopc(aco_opcode::v_cmp_eq_f16, bld.def(bld.lm), values[i], values[i]);
++            values[i] = bld.vop2(aco_opcode::v_cndmask_b32, bld.def(v2b), Operand::zero(2),
++                                 values[i], is_not_nan);
++         } else {
++            Temp is_not_nan =
++               bld.vopc(aco_opcode::v_cmp_eq_f32, bld.def(bld.lm), values[i], values[i]);
++            values[i] = bld.vop2(aco_opcode::v_cndmask_b32, bld.def(v1), Operand::zero(),
++                                 values[i], is_not_nan);
++         }
+       }
+    }
+ 
+diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+index 3a413f9..1d541fd 100644
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -1344,7 +1344,9 @@ radv_device_init_compiler_info(struct radv_device *device)
+             .disable_shrink_image_store = pdev->drirc.debug.disable_shrink_image_store,
+             .disable_sinking_load_input_fs = pdev->drirc.debug.disable_sinking_load_input_fs,
+             .disable_trunc_coord = pdev->drirc.debug.disable_trunc_coord,
+-            .enable_mrt_output_nan_fixup = pdev->drirc.debug.enable_mrt_output_nan_fixup,
++            .enable_mrt_output_nan_fixup =
++               pdev->drirc.debug.enable_mrt_output_nan_fixup || pdev->xclipse_nan_fixup >= 2,
++            .xclipse_nanfix = pdev->xclipse_nan_fixup >= 1,
+             .emulate_rt = radv_emulate_rt(pdev),
+             .split_fma = pdev->drirc.debug.split_fma,
+             .ssbo_non_uniform = pdev->drirc.debug.ssbo_non_uniform,
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index 5f473bb..d4e1b26 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -131,6 +131,24 @@ radv_xclipse_flag_off(const char *env, const char *prop)
+    return false;
+ }
+ 
++/* Integer Xclipse knob: the env var, else `setprop debug.<prop> <n>`, else `def`. */
++static int
++radv_xclipse_int(const char *env, const char *prop, int def)
++{
++   const char *e = getenv(env);
++   if (e && e[0])
++      return atoi(e);
++#if DETECT_OS_ANDROID
++   char full[PROP_NAME_MAX], val[PROP_VALUE_MAX] = {0};
++   snprintf(full, sizeof(full), "debug.%s", prop);
++   if (__system_property_get(full, val) > 0 && val[0])
++      return atoi(val);
++#else
++   (void)prop;
++#endif
++   return def;
++}
++
+ /* Allocatable system memory from /proc/meminfo MemAvailable; 0 if unavailable (callers must treat
+  * 0 as "don't clamp"). Queried per frame, possibly from a thread the GPU waits on: raw
+  * open/read/close, no stdio or malloc, cached ~500ms. */
+@@ -3176,6 +3194,29 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+    pdev->emulate_astc = pdev->drirc.features.require_astc;
+ #endif
+ 
++   /* NaN at the colour export. A Maxwell shader translated to another ISA does not round exactly
++    * like the original (rsq/rcp/log of edge values, FMZ multiplies, fused or split FMA), so a pixel
++    * can come out NaN where the console wrote a number. NaN never fades: blending, bloom
++    * downsamples, blurs and TAA history spread it to its neighbours each frame, giving black
++    * squares that grow and blink. Replacing NaN by 0 where it is exported stops it at the pixel
++    * that made it. Half-float targets (scene colour, bloom, TAA history) by default: no data
++    * survives a 32-to-16-bit conversion as a bit pattern, so nothing legitimate is lost. 32-bit
++    * float targets can carry packed integers (uintBitsToFloat, -1 is a NaN pattern): there, level 1
++    * cleans only values the shader computed with float arithmetic (followed through moves, vectors,
++    * selects and phis at compile time), never a load, a texel or an integer written as float; level
++    * 2 cleans everything. Two VALU per cleaned channel, float targets only. */
++   pdev->xclipse_nan_fixup = 0;
++   if (pdev->info.gfx11_shader_core) {
++      const int v = radv_xclipse_int("RADV_XCLIPSE_NANFIX", "radv_xclipse_nanfix", 1);
++      pdev->xclipse_nan_fixup = CLAMP(v, 0, 2);
++#if DETECT_OS_ANDROID
++      AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[ARM] nanfix=%d (%s)", pdev->xclipse_nan_fixup,
++                      pdev->xclipse_nan_fixup == 2   ? "NaN -> 0 on every float target"
++                      : pdev->xclipse_nan_fixup == 1 ? "NaN -> 0 on half-float targets, computed fp32"
++                                                     : "off");
++#endif
++   }
++
+    const char *name = ac_get_gpu_display_name(&pdev->info);
+    snprintf(pdev->name, sizeof(pdev->name), "AMD RADV %s%s", name, radv_get_compiler_string(pdev));
+    snprintf(pdev->marketing_name, sizeof(pdev->name), "%s (RADV %s%s)", pdev->info.marketing_name, name,
+diff --git a/src/amd/vulkan/radv_physical_device.h b/src/amd/vulkan/radv_physical_device.h
+index 821a641..0abe97b 100644
+--- a/src/amd/vulkan/radv_physical_device.h
++++ b/src/amd/vulkan/radv_physical_device.h
+@@ -174,6 +174,10 @@ struct radv_physical_device {
+    /* Xclipse: same for ETC2/EAC (codes 123..132). Implies !emulate_etc2. */
+    bool xclipse_native_etc2;
+ 
++   /* Xclipse: NaN written by a pixel shader becomes 0 at the colour export (radv_xclipse_nanfix):
++    * 0 off, 1 half-float targets (16-bit, 11/10-bit), 2 every float target. */
++   uint8_t xclipse_nan_fixup;
++
+    VkPhysicalDeviceMemoryProperties memory_properties;
+    enum radeon_bo_domain memory_domains[VK_MAX_MEMORY_TYPES];
+    enum radeon_bo_flag memory_flags[VK_MAX_MEMORY_TYPES];
+diff --git a/src/amd/vulkan/radv_pipeline.c b/src/amd/vulkan/radv_pipeline.c
+index 9f295c9..7b78f0f 100644
+--- a/src/amd/vulkan/radv_pipeline.c
++++ b/src/amd/vulkan/radv_pipeline.c
+@@ -453,12 +453,18 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
+ 
+       };
+ 
++      /* The epilog has no provenance to look at: the main part cleans what float arithmetic made. */
++      late_options.nan_fixup_arith_outputs =
++         stage->info.ps.has_epilog && compiler_info->key.xclipse_nanfix && !stage->nir->info.internal;
++
+       if (!stage->info.ps.has_epilog) {
+          late_options.dual_src_blend = gfx_state->ps.epilog.mrt0_is_dual_src;
+          late_options.color_is_int8 = gfx_state->ps.epilog.color_is_int8;
+          late_options.color_is_int10 = gfx_state->ps.epilog.color_is_int10;
++         /* Per-MRT mask: a logical && would keep only MRT0. */
+          late_options.enable_mrt_output_nan_fixup =
+-            gfx_state->ps.epilog.enable_mrt_output_nan_fixup && !stage->nir->info.internal;
++            !stage->nir->info.internal ? gfx_state->ps.epilog.enable_mrt_output_nan_fixup : 0;
++         late_options.nan_fixup_arith = !stage->nir->info.internal ? gfx_state->ps.epilog.nan_fixup_arith : 0;
+          /* Need to filter out unwritten color slots. */
+          late_options.spi_shader_col_format =
+             gfx_state->ps.epilog.spi_shader_col_format & stage->info.ps.colors_written;
+diff --git a/src/amd/vulkan/radv_pipeline_graphics.c b/src/amd/vulkan/radv_pipeline_graphics.c
+index b46eae2..79ffcf9 100644
+--- a/src/amd/vulkan/radv_pipeline_graphics.c
++++ b/src/amd/vulkan/radv_pipeline_graphics.c
+@@ -151,6 +151,17 @@ format_is_float32(VkFormat format)
+    return channel >= 0 && desc->channel[channel].type == UTIL_FORMAT_TYPE_FLOAT && desc->channel[channel].size == 32;
+ }
+ 
++/* Float formats narrower than 32 bits (16-bit, 11/10-bit): the export converts, so no bit pattern
++ * written by the shader survives and a NaN carries no data. */
++static bool
++format_is_small_float(VkFormat format)
++{
++   const struct util_format_description *desc = radv_format_description(format);
++   int channel = vk_format_get_first_non_void_channel(format);
++
++   return channel >= 0 && desc->channel[channel].type == UTIL_FORMAT_TYPE_FLOAT && desc->channel[channel].size < 32;
++}
++
+ static bool
+ format_ignores_signed_zero(VkFormat format)
+ {
+@@ -1471,7 +1482,7 @@ radv_graphics_shaders_link_varyings(struct radv_shader_stage *stages, enum amd_g
+ struct radv_ps_epilog_key
+ radv_generate_ps_epilog_key(const struct radv_compiler_info *compiler_info, const struct radv_ps_epilog_state *state)
+ {
+-   unsigned col_format = 0, is_int8 = 0, is_int10 = 0, is_float32 = 0, z_format = 0, no_signed_zero = 0;
++   unsigned col_format = 0, is_int8 = 0, is_int10 = 0, is_float32 = 0, is_small_float = 0, z_format = 0, no_signed_zero = 0;
+    struct radv_ps_epilog_key key;
+ 
+    memset(&key, 0, sizeof(key));
+@@ -1505,6 +1516,8 @@ radv_generate_ps_epilog_key(const struct radv_compiler_info *compiler_info, cons
+             is_int10 |= 1 << i;
+          if (format_is_float32(fmt))
+             is_float32 |= 1 << i;
++         if (format_is_small_float(fmt))
++            is_small_float |= 1 << i;
+       }
+ 
+       col_format |= cf << (4 * i);
+@@ -1528,6 +1541,9 @@ radv_generate_ps_epilog_key(const struct radv_compiler_info *compiler_info, cons
+       key.color_map[1] = 1;
+       key.colors_needed |= (key.colors_needed & 0xf) << 4;
+       no_signed_zero |= 0x2;
++      /* The second source is blended into the same target: it gets the same NaN treatment. */
++      is_float32 |= (is_float32 & 0x1) << 1;
++      is_small_float |= (is_small_float & 0x1) << 1;
+    }
+ 
+    z_format = ac_get_spi_shader_z_format(state->has_depth_output && !state->ignore_depth_output,
+@@ -1538,7 +1554,9 @@ radv_generate_ps_epilog_key(const struct radv_compiler_info *compiler_info, cons
+    key.spi_shader_col_format = col_format;
+    key.color_is_int8 = compiler_info->ac->has_cb_lt16bit_int_clamp_bug ? is_int8 : 0;
+    key.color_is_int10 = compiler_info->ac->has_cb_lt16bit_int_clamp_bug ? is_int10 : 0;
+-   key.enable_mrt_output_nan_fixup = compiler_info->key.enable_mrt_output_nan_fixup ? is_float32 : 0;
++   key.enable_mrt_output_nan_fixup = (compiler_info->key.enable_mrt_output_nan_fixup ? is_float32 : 0) |
++                                     (compiler_info->key.xclipse_nanfix ? is_small_float : 0);
++   key.nan_fixup_arith = compiler_info->key.xclipse_nanfix ? is_float32 & ~key.enable_mrt_output_nan_fixup : 0;
+    key.no_signed_zero = no_signed_zero;
+    key.colors_written = state->colors_written;
+    key.mrt0_is_dual_src = state->mrt0_is_dual_src && key.colors_needed & 0xf;
+diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+index ef370e1..15d8b3a 100644
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -4071,6 +4071,9 @@ radv_create_ps_epilog(struct radv_device *device, const struct radv_ps_epilog_ke
+    stage_key.keep_executable_info = keep_shader_info;
+    radv_aco_convert_shader_info(&ac_info, &info, &args, compiler_info);
+    radv_aco_fill_compiler_options(&ac_opts, compiler_info, &stage_key, NULL, false, dump_shader);
++   /* No graphics state here (NULL above): take the per-MRT NaN mask from the epilog key, or a
++    * separately compiled epilog (GPL, shader objects, dynamic colour state) never applies it. */
++   ac_opts.enable_mrt_output_nan_fixup = key->enable_mrt_output_nan_fixup;
+    radv_aco_convert_ps_epilog_key(&ac_epilog_info, key, &args);
+    aco_compile_ps_epilog(&ac_opts, &ac_info, &ac_epilog_info, &args.ac, &radv_aco_build_shader_part, (void **)&binary);
+ 
+diff --git a/src/amd/vulkan/radv_shader.h b/src/amd/vulkan/radv_shader.h
+index fa3b0e2..4572523 100644
+--- a/src/amd/vulkan/radv_shader.h
++++ b/src/amd/vulkan/radv_shader.h
+@@ -124,7 +124,9 @@ struct radv_ps_epilog_key {
+    bool lower_1bit_sample_mask_to_discard : 1;
+    bool alpha_to_coverage_via_mrtz : 1;
+    bool alpha_to_one : 1;
+-   uint32_t reserved : 19;
++   /* Xclipse: 32-bit float MRTs where NaN made by float arithmetic becomes 0 (monolithic only). */
++   uint32_t nan_fixup_arith : 8;
++   uint32_t reserved : 11;
+ };
+ 
+ struct radv_spirv_to_nir_options {
+@@ -611,7 +613,8 @@ struct radv_compiler_info {
+       uint32_t gfx10_descriptor_alias_robust : 1;
+       uint32_t nir_debug_info : 1;
+       uint32_t use_elf : 1;
+-      uint32_t padding : 24;
++      uint32_t xclipse_nanfix : 1;
++      uint32_t padding : 23;
+ 
+       int32_t force_aniso;
+ 
+-- 
+2.43.0
+
