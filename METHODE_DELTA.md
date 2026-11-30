@@ -397,6 +397,10 @@ téléphone pour l'upscaling (FSR 4 sur le NPU Hexagon d'une Retroid Pocket 6) g
 FPS pour une énergie par image légèrement plus élevée. C'est une piste de recherche, pas un levier
 immédiat.
 
+La suite de cette recherche, [`METHODE_REMANENCE.md`](METHODE_REMANENCE.md), propose une autre voie pour les
+pixels, sans unité matricielle ni NPU. Le pilote retient la position de chaque sommet, connaît donc le mouvement
+exact de chaque pixel, et ne recalcule qu'une partie des pixels à chaque image.
+
 ## 5. Ce que ça donne en chiffres
 
 Les gains se multiplient seulement quand ils visent le même goulot. Dans Tears of the Kingdom, la
