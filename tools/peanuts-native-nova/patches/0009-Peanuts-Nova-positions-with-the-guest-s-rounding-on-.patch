@@ -1,0 +1,342 @@
+From 77c7d4db6e5cef9bfece92c18200776d564bf4dd Mon Sep 17 00:00:00 2001
+From: nova <nova@localhost>
+Date: Mon, 30 Nov 2026 05:14:43 +0000
+Subject: [PATCH] Peanuts Nova: positions with the guest's rounding, on every
+ driver
+
+The translation is relaxed, so a host compiler may fuse a multiply and an
+add into an FMA in one pipeline and not in another: the same geometry drawn
+by two passes then differs in the last bit of its depth (z-fighting and
+flicker, in any game). At module load, every operation feeding a vertex,
+tessellation, geometry or mesh shader's position, clip or cull distance is
+decorated NoContraction (vka_spv_precise_pos). No re-port needed.
+DM_VK_PRECISE: 1 default, 2 every float operation of every stage, 0 off.
+---
+ dm/gfx/vk_android/vka_shader.c     |  17 +++++
+ dm/gfx/vk_android/vka_spvpatch.c   | 117 +++++++++++++++++++++++++++++
+ dm/gfx/vk_android/vka_spvpatch.h   |   6 ++
+ dm/host/tests/t_android_spvpatch.c | 101 +++++++++++++++++++++++++
+ docs/advanced_settings.tsv         |   1 +
+ docs/env_switches.tsv              |   1 +
+ 6 files changed, 243 insertions(+)
+
+diff --git a/dm/gfx/vk_android/vka_shader.c b/dm/gfx/vk_android/vka_shader.c
+index 8647dc56..79aab78a 100644
+--- a/dm/gfx/vk_android/vka_shader.c
++++ b/dm/gfx/vk_android/vka_shader.c
+@@ -406,6 +406,22 @@ static void quad_shfl(uint64_t key, int stage, uint32_t **w, size_t *nb) {
+     free(*w); *w = o; *nb = on * 4;
+ }
+ // PEANUTS end
++// PEANUTS begin: positions with the guest's rounding (vka_spv_precise_pos has the why: relaxed translation lets the host fuse a vertex shader's multiply and add in one
++// pipeline and not another, so two passes over the same geometry z-fight and flicker). DM_VK_PRECISE (restart): 1 (default, every driver) the expression feeding the
++// position of vertex, tessellation, geometry and mesh modules; 2 every float operation of every module (the exact translation, slower pixel shaders: a test for a
++// game whose flicker is in other values); 0 off
++static void precise_pos(uint64_t key, int stage, uint32_t **w, size_t *nb) {
++    int mode = VKA_ENV("DM_VK_PRECISE", 1);
++    if (mode <= 0 || (mode == 1 && (stage == DMSH_VK_STAGE_FS || stage == DMSH_VK_STAGE_CS))) return;
++    size_t count = 0; uint32_t *o = vka_spv_precise_pos(*w, *nb / sizeof **w, mode >= 2, &count);
++    if (!o) return;
++    static _Atomic uint64_t n, ops;
++    uint64_t k = atomic_fetch_add(&n, 1) + 1, d = atomic_fetch_add(&ops, (count - *nb / sizeof **w) / 3) + (count - *nb / sizeof **w) / 3;
++    if (k == 1 || !(k & (k - 1)))
++        VLOG("precise positions: %llu modules, %llu operations made exact (latest %016llx; DM_VK_PRECISE=%d, 0 off, 2 every operation)", (unsigned long long)k, (unsigned long long)d, (unsigned long long)key, mode);
++    free(*w); *w = o; *nb = count * sizeof **w;
++}
++// PEANUTS end
+ // The library's words for a module, made ready for this device: subgroups of one lane where the stage has none (single_lane), a geometry shader's empty runs filled (gs_fill)
+ static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_t *nb) {
+     if (e->stage == DMSH_VK_STAGE_FS) {   // PEANUTS(upstream-candidate): apply depth precision to existing packs and every derived pixel module.
+@@ -413,6 +429,7 @@ static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_
+         uint32_t *precise = vka_spv_precise_depth(*w, *nb / sizeof **w, &count);
+         if (precise) { free(*w); *w = precise; *nb = count * sizeof **w; }
+     }
++    precise_pos(key, e->stage, w, nb);   // PEANUTS: positions with the guest's rounding (every driver)
+     if (e->flags & DMSH_VK_F_SUBGROUP) single_lane(key, e->stage, w, nb);
+     if (e->flags & DMSH_VK_F_SUBGROUP) quad_shfl(key, e->stage, w, nb);   // PEANUTS: quad shuffles keep their helper lanes
+     gs_fill(key, e->stage, w, nb);
+diff --git a/dm/gfx/vk_android/vka_spvpatch.c b/dm/gfx/vk_android/vka_spvpatch.c
+index 3e812e4b..31af9a1e 100644
+--- a/dm/gfx/vk_android/vka_spvpatch.c
++++ b/dm/gfx/vk_android/vka_spvpatch.c
+@@ -1803,3 +1803,120 @@ done:
+ }
+ #undef QX_OP
+ // PEANUTS end
++
++// PEANUTS begin: vertex positions computed with the guest's rounding (vka_spv_precise_pos; docs/reference/shaders.md "Positions with the guest's rounding").
++// The library is translated with relaxed precision (dmsh_build.py XLATE_REDUCED=1): only the pixel stage's exact operations carry NoContraction, so a host compiler may
++// fuse a multiply and an add of a vertex shader into one FMA, and may do so in one pipeline and not in another. Two passes that compute the same position with two
++// different shaders (a depth prepass and the colour pass, a shadow caster drawn twice, decals over their surface) then disagree in the last bit: an EQUAL or LEQUAL
++// test fails on some pixels and not others from frame to frame, z-fighting and flicker in any game. Maxwell's code has its fusions explicit (FFMA), so marking the
++// expression that feeds the position NoContraction gives every pipeline the guest's own result. The expression is followed through bit-casts, composites, selects,
++// phis, the GLSL.std.450 instructions and the loads of Function / Private variables (the translator keeps registers that cross blocks in them: every store into such
++// a variable joins). Only that expression changes: texture coordinates, colours and the rest of the shader stay fast. all = 1: every float operation of the module
++// instead (the translator's exact mode, as Ryujinx's Vulkan backend translates), for a game whose flicker is in other values
++uint32_t *vka_spv_precise_pos(const uint32_t *w, size_t nw, int all, size_t *out_count) {
++    enum { PP_ExtInstImport = 11, PP_ExtInst = 12, PP_TypeArray = 28, PP_TypeRuntimeArray = 29, PP_TypeStruct = 30, PP_TypePointer = 32, PP_Function = 54,
++           PP_Variable = 59, PP_Load = 61, PP_Store = 62, PP_AccessChain = 65, PP_InBoundsAccessChain = 66, PP_PtrAccessChain = 67, PP_InBoundsPtrAccessChain = 70,
++           PP_Decorate = 71, PP_MemberDecorate = 72, PP_DecorationGroup = 73, PP_VectorShuffle = 79, PP_CompositeConstruct = 80, PP_CompositeExtract = 81,
++           PP_CopyObject = 83, PP_FConvert = 115, PP_Bitcast = 124, PP_FNegate = 127, PP_FAdd = 129, PP_FSub = 131, PP_FMul = 133, PP_FDiv = 136,
++           PP_VectorTimesScalar = 142, PP_MatrixTimesScalar = 143, PP_VectorTimesMatrix = 144, PP_MatrixTimesVector = 145, PP_MatrixTimesMatrix = 146, PP_Dot = 148,
++           PP_Select = 169, PP_Phi = 245, PP_DecBuiltIn = 11, PP_NoContraction = 42, PP_BIPosition = 0, PP_BIClip = 3, PP_BICull = 4,
++           PP_SCOutput = 3, PP_SCPrivate = 6, PP_SCFunction = 7, PP_Fma = 50 };
++    if (nw < 5 || w[0] != 0x07230203 || !w[3] || w[3] > 0x3fffff) return NULL;
++    uint32_t bound = w[3], glsl = 0;
++    size_t insert = 0, nstores = 0;
++    struct pp { uint32_t off, base, head; unsigned char first, stride, arith, precise, seen, root, sc, kind; };   // kind 1: a load (pointer at first)
++    struct pp *x = calloc(bound, sizeof *x);
++    uint32_t *queue = malloc((size_t)bound * sizeof *queue), *out = NULL, *st_val = NULL, *st_next = NULL;
++    size_t size = 0, additions = 0;
++    if (!x || !queue) goto done;
++    for (size_t i = 5; i < nw;) {   // the stores, counted for their index
++        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
++        if (!len || len > nw - i) goto done;
++        if (op == PP_Store) nstores++;
++        i += len;
++    }
++    st_val = malloc((nstores + 1) * sizeof *st_val); st_next = malloc((nstores + 1) * sizeof *st_next);
++    if (!st_val || !st_next) goto done;
++    nstores = 0;
++    for (size_t i = 5; i < nw;) {
++        uint32_t op = w[i] & 0xffff, len = w[i] >> 16; const uint32_t *in = w + i;
++        if (op == PP_ExtInstImport && len == 6 && !memcmp(in + 2, "GLSL.std.450", 13)) glsl = in[1];
++        if ((op == PP_Decorate || op == PP_MemberDecorate || op == PP_DecorationGroup) && !insert) insert = i;
++        if (op == PP_Decorate && len == 3 && in[2] == PP_NoContraction && in[1] < bound) x[in[1]].precise = 1;
++        if (op == PP_Decorate && len == 4 && in[2] == PP_DecBuiltIn && in[1] < bound && (in[3] == PP_BIPosition || in[3] == PP_BIClip || in[3] == PP_BICull)) x[in[1]].root = 1;
++        if (op == PP_MemberDecorate && len == 5 && in[3] == PP_DecBuiltIn && in[4] == PP_BIPosition && in[1] < bound) x[in[1]].root = 1;   // gl_PerVertex
++        if ((op == PP_TypeArray || op == PP_TypeRuntimeArray) && len >= 3 && in[1] < bound && in[2] < bound) x[in[1]].base = in[2];   // the element
++        if (op == PP_TypePointer && len == 4 && in[1] < bound && in[3] < bound) x[in[1]].base = in[3];   // the pointee
++        if (op == PP_Variable && len >= 4 && in[1] < bound && in[2] < bound) {
++            struct pp *v = &x[in[2]]; v->sc = (unsigned char)(in[3] == PP_SCOutput ? 1 : in[3] == PP_SCFunction || in[3] == PP_SCPrivate ? 2 : 0);
++            if (v->sc == 1 && !v->root) {   // an output whose type is (an array of) gl_PerVertex
++                uint32_t t = x[in[1]].base;
++                for (int hop = 0; hop < 4 && t && t < bound && !x[t].root; hop++) t = x[t].base;
++                if (t && t < bound && x[t].root) v->root = 1;
++            }
++            v->base = in[2];
++        }
++        if ((op == PP_AccessChain || op == PP_InBoundsAccessChain || op == PP_PtrAccessChain || op == PP_InBoundsPtrAccessChain) && len >= 4 && in[2] < bound && in[3] < bound)
++            x[in[2]].base = x[in[3]].base ? x[in[3]].base : in[3];
++        if (op == PP_Store && len >= 3 && in[1] < bound && in[2] < bound) {
++            uint32_t b = x[in[1]].base ? x[in[1]].base : in[1];
++            st_val[nstores] = in[2]; st_next[nstores] = x[b].head; x[b].head = (uint32_t)++nstores;
++        }
++        unsigned first = 0, stride = 1, arith = 0, kind = 0;
++        if ((op == PP_FAdd || op == PP_FSub || op == PP_FMul || op == PP_FDiv || op == PP_VectorTimesScalar || op == PP_MatrixTimesScalar || op == PP_VectorTimesMatrix ||
++             op == PP_MatrixTimesVector || op == PP_MatrixTimesMatrix || op == PP_Dot) && len == 5) { first = 3; arith = 1; }
++        else if (op == PP_ExtInst && len >= 6 && glsl && in[3] == glsl) { first = 5; arith = in[4] == PP_Fma; }
++        else if ((op == PP_FNegate || op == PP_CopyObject || op == PP_Bitcast || op == PP_FConvert) && len == 4) first = 3;
++        else if ((op == PP_CompositeExtract && len >= 4) || (op == PP_VectorShuffle && len >= 5)) first = 3;   // (the composite / the two vectors; the literals after them are not ids: see the walk)
++        else if (op == PP_CompositeConstruct && len >= 4) first = 3;
++        else if (op == PP_Select && len == 6) first = 4;
++        else if (op == PP_Phi && len >= 5) { first = 3; stride = 2; }
++        else if (op == PP_Load && len >= 4) { first = 3; kind = 1; }
++        if (first && in[2] < bound && op != PP_Variable) {
++            struct pp *e = &x[in[2]];
++            e->off = (uint32_t)i; e->first = (unsigned char)first; e->stride = (unsigned char)stride; e->arith = (unsigned char)arith; e->kind = (unsigned char)kind;
++        }
++        i += len;
++    }
++    if (!insert) goto done;
++    if (all) {
++        for (uint32_t id = 1; id < bound; id++) if (x[id].arith && !x[id].precise) { x[id].seen = 1; queue[size++] = id; additions++; }
++    } else {
++        for (uint32_t b = 1; b < bound; b++) if (x[b].root && x[b].sc == 1)
++            for (uint32_t s = x[b].head; s; s = st_next[s - 1]) { uint32_t v = st_val[s - 1]; if (!x[v].seen) { x[v].seen = 1; queue[size++] = v; } }
++        for (size_t q = 0; q < size; q++) {
++            const struct pp *e = &x[queue[q]];
++            if (!e->first) continue;
++            if (e->arith && !e->precise) additions++;
++            const uint32_t *in = w + e->off; unsigned len = in[0] >> 16, op = in[0] & 0xffff;
++            if (e->kind == 1) {   // a load: the variable's stores, when it is a Function / Private one
++                uint32_t p = in[3], b = p < bound && x[p].base ? x[p].base : p;
++                if (b >= bound || x[b].sc != 2 || x[b].root) continue;
++                x[b].root = 1;   // (visited)
++                for (uint32_t s = x[b].head; s; s = st_next[s - 1]) { uint32_t v = st_val[s - 1]; if (v < bound && !x[v].seen) { x[v].seen = 1; queue[size++] = v; } }
++                continue;
++            }
++            unsigned end = op == PP_CompositeExtract ? 4 : op == PP_VectorShuffle ? 5 : len;
++            for (unsigned j = e->first; j < end; j += e->stride) {
++                uint32_t id = in[j];
++                if (id >= bound || x[id].seen) continue;
++                x[id].seen = 1; queue[size++] = id;
++            }
++        }
++    }
++    if (!additions || nw > SIZE_MAX / sizeof *out - 3 * additions) goto done;
++    out = malloc((nw + 3 * additions) * sizeof *out);
++    if (!out) goto done;
++    memcpy(out, w, insert * sizeof *out);
++    size_t pos = insert;
++    for (size_t q = 0; q < size; q++) {
++        uint32_t id = queue[q];
++        if (x[id].arith && !x[id].precise) { out[pos++] = (3u << 16) | PP_Decorate; out[pos++] = id; out[pos++] = PP_NoContraction; }
++    }
++    memcpy(out + pos, w + insert, (nw - insert) * sizeof *out);
++    *out_count = nw + 3 * additions;
++done:
++    free(x); free(queue); free(st_val); free(st_next);
++    return out;
++}
++// PEANUTS end
+diff --git a/dm/gfx/vk_android/vka_spvpatch.h b/dm/gfx/vk_android/vka_spvpatch.h
+index 0fb9a50e..7c227657 100644
+--- a/dm/gfx/vk_android/vka_spvpatch.h
++++ b/dm/gfx/vk_android/vka_spvpatch.h
+@@ -63,3 +63,9 @@ uint32_t *vka_spv_precise_depth(const uint32_t *words, size_t count, size_t *out
+ // the calls replaced); NULL with err empty when there is none, NULL with the reason in err when it cannot be rewritten
+ uint32_t *vka_spv_quad_shfl(const uint32_t *w, size_t nw, size_t *out_nw, int *sites, char *err, size_t errn);
+ // PEANUTS end
++
++// PEANUTS begin: the expression feeding a pre-rasterization stage's position (BuiltIn Position, ClipDistance, CullDistance, gl_PerVertex) marked NoContraction, so
++// every pipeline computes a vertex's position with the guest's rounding (vka_spvpatch.c vka_spv_precise_pos); all = 1: every float operation of the module instead.
++// A malloc'd copy (*out_count words), NULL when nothing is added
++uint32_t *vka_spv_precise_pos(const uint32_t *words, size_t count, int all, size_t *out_count);
++// PEANUTS end
+diff --git a/dm/host/tests/t_android_spvpatch.c b/dm/host/tests/t_android_spvpatch.c
+index 5de0be37..132ea1af 100644
+--- a/dm/host/tests/t_android_spvpatch.c
++++ b/dm/host/tests/t_android_spvpatch.c
+@@ -56,6 +56,84 @@ static const uint32_t GS_CULL_STREAM[223] = {
+ static int g_fail;
+ #define CHECK(c, ...) do { if (!(c)) { g_fail++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+ static int have_val(void) { return system("spirv-val --version >/dev/null 2>&1") == 0; }
++// PEANUTS: vka_spv_precise_pos. PP_A (spirv-as): a Position variable fed by FMul+FAdd through a Function variable and by an Fma through two bit-casts (ids 18, 19, 20),
++// a colour output fed by FMul+FAdd (25, 26). PP_B (glslangValidator): gl_PerVertex through an access chain, r = a.x*a.y + a.z then r *= a.x under a branch (20, 24, 36),
++// the colour's own a.x*a.y + a.z (55, 58)
++static const uint32_t PP_A[] = {
++    0x07230203, 0x00010300, 0x00070000, 0x0000001c, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
++    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
++    0x0008000f, 0x00000000, 0x00000002, 0x6e69616d, 0x00000000, 0x00000003, 0x00000004, 0x00000005,
++    0x00040047, 0x00000003, 0x0000000b, 0x00000000, 0x00040047, 0x00000004, 0x0000001e, 0x00000000,
++    0x00040047, 0x00000005, 0x0000001e, 0x00000000, 0x00020013, 0x00000006, 0x00030021, 0x00000007,
++    0x00000006, 0x00030016, 0x00000008, 0x00000020, 0x00040015, 0x00000009, 0x00000020, 0x00000000,
++    0x00040017, 0x0000000a, 0x00000008, 0x00000004, 0x00040020, 0x0000000b, 0x00000001, 0x0000000a,
++    0x00040020, 0x0000000c, 0x00000003, 0x0000000a, 0x00040020, 0x0000000d, 0x00000007, 0x00000008,
++    0x0004003b, 0x0000000b, 0x00000005, 0x00000001, 0x0004003b, 0x0000000c, 0x00000003, 0x00000003,
++    0x0004003b, 0x0000000c, 0x00000004, 0x00000003, 0x00050036, 0x00000006, 0x00000002, 0x00000000,
++    0x00000007, 0x000200f8, 0x0000000e, 0x0004003b, 0x0000000d, 0x0000000f, 0x00000007, 0x0004003d,
++    0x0000000a, 0x00000010, 0x00000005, 0x00050051, 0x00000008, 0x00000011, 0x00000010, 0x00000000,
++    0x00050085, 0x00000008, 0x00000012, 0x00000011, 0x00000011, 0x00050081, 0x00000008, 0x00000013,
++    0x00000012, 0x00000011, 0x0003003e, 0x0000000f, 0x00000013, 0x0008000c, 0x00000008, 0x00000014,
++    0x00000001, 0x00000032, 0x00000011, 0x00000011, 0x00000011, 0x0004007c, 0x00000009, 0x00000015,
++    0x00000014, 0x0004007c, 0x00000008, 0x00000016, 0x00000015, 0x0004003d, 0x00000008, 0x00000017,
++    0x0000000f, 0x00070050, 0x0000000a, 0x00000018, 0x00000017, 0x00000016, 0x00000011, 0x00000011,
++    0x0003003e, 0x00000003, 0x00000018, 0x00050085, 0x00000008, 0x00000019, 0x00000011, 0x00000011,
++    0x00050081, 0x00000008, 0x0000001a, 0x00000019, 0x00000011, 0x00070050, 0x0000000a, 0x0000001b,
++    0x0000001a, 0x0000001a, 0x0000001a, 0x0000001a, 0x0003003e, 0x00000004, 0x0000001b, 0x000100fd,
++    0x00010038,
++};
++static const uint32_t PP_B[] = {
++    0x07230203, 0x00010000, 0x0008000b, 0x0000003c, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
++    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
++    0x0008000f, 0x00000000, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000b, 0x00000028, 0x00000032,
++    0x00030003, 0x00000002, 0x000001c2, 0x00040005, 0x00000004, 0x6e69616d, 0x00000000, 0x00030005,
++    0x00000008, 0x00000072, 0x00030005, 0x0000000b, 0x00000061, 0x00060005, 0x00000026, 0x505f6c67,
++    0x65567265, 0x78657472, 0x00000000, 0x00060006, 0x00000026, 0x00000000, 0x505f6c67, 0x7469736f,
++    0x006e6f69, 0x00070006, 0x00000026, 0x00000001, 0x505f6c67, 0x746e696f, 0x657a6953, 0x00000000,
++    0x00070006, 0x00000026, 0x00000002, 0x435f6c67, 0x4470696c, 0x61747369, 0x0065636e, 0x00070006,
++    0x00000026, 0x00000003, 0x435f6c67, 0x446c6c75, 0x61747369, 0x0065636e, 0x00030005, 0x00000028,
++    0x00000000, 0x00030005, 0x00000032, 0x00000063, 0x00040047, 0x0000000b, 0x0000001e, 0x00000000,
++    0x00030047, 0x00000026, 0x00000002, 0x00050048, 0x00000026, 0x00000000, 0x0000000b, 0x00000000,
++    0x00050048, 0x00000026, 0x00000001, 0x0000000b, 0x00000001, 0x00050048, 0x00000026, 0x00000002,
++    0x0000000b, 0x00000003, 0x00050048, 0x00000026, 0x00000003, 0x0000000b, 0x00000004, 0x00040047,
++    0x00000032, 0x0000001e, 0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002,
++    0x00030016, 0x00000006, 0x00000020, 0x00040020, 0x00000007, 0x00000007, 0x00000006, 0x00040017,
++    0x00000009, 0x00000006, 0x00000004, 0x00040020, 0x0000000a, 0x00000001, 0x00000009, 0x0004003b,
++    0x0000000a, 0x0000000b, 0x00000001, 0x00040015, 0x0000000c, 0x00000020, 0x00000000, 0x0004002b,
++    0x0000000c, 0x0000000d, 0x00000000, 0x00040020, 0x0000000e, 0x00000001, 0x00000006, 0x0004002b,
++    0x0000000c, 0x00000011, 0x00000001, 0x0004002b, 0x0000000c, 0x00000015, 0x00000002, 0x0004002b,
++    0x0000000c, 0x00000019, 0x00000003, 0x0004002b, 0x00000006, 0x0000001c, 0x00000000, 0x00020014,
++    0x0000001d, 0x0004001c, 0x00000025, 0x00000006, 0x00000011, 0x0006001e, 0x00000026, 0x00000009,
++    0x00000006, 0x00000025, 0x00000025, 0x00040020, 0x00000027, 0x00000003, 0x00000026, 0x0004003b,
++    0x00000027, 0x00000028, 0x00000003, 0x00040015, 0x00000029, 0x00000020, 0x00000001, 0x0004002b,
++    0x00000029, 0x0000002a, 0x00000000, 0x0004002b, 0x00000006, 0x0000002e, 0x3f800000, 0x00040020,
++    0x00000030, 0x00000003, 0x00000009, 0x0004003b, 0x00000030, 0x00000032, 0x00000003, 0x00050036,
++    0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003b, 0x00000007,
++    0x00000008, 0x00000007, 0x00050041, 0x0000000e, 0x0000000f, 0x0000000b, 0x0000000d, 0x0004003d,
++    0x00000006, 0x00000010, 0x0000000f, 0x00050041, 0x0000000e, 0x00000012, 0x0000000b, 0x00000011,
++    0x0004003d, 0x00000006, 0x00000013, 0x00000012, 0x00050085, 0x00000006, 0x00000014, 0x00000010,
++    0x00000013, 0x00050041, 0x0000000e, 0x00000016, 0x0000000b, 0x00000015, 0x0004003d, 0x00000006,
++    0x00000017, 0x00000016, 0x00050081, 0x00000006, 0x00000018, 0x00000014, 0x00000017, 0x0003003e,
++    0x00000008, 0x00000018, 0x00050041, 0x0000000e, 0x0000001a, 0x0000000b, 0x00000019, 0x0004003d,
++    0x00000006, 0x0000001b, 0x0000001a, 0x000500ba, 0x0000001d, 0x0000001e, 0x0000001b, 0x0000001c,
++    0x000300f7, 0x00000020, 0x00000000, 0x000400fa, 0x0000001e, 0x0000001f, 0x00000020, 0x000200f8,
++    0x0000001f, 0x0004003d, 0x00000006, 0x00000021, 0x00000008, 0x00050041, 0x0000000e, 0x00000022,
++    0x0000000b, 0x0000000d, 0x0004003d, 0x00000006, 0x00000023, 0x00000022, 0x00050085, 0x00000006,
++    0x00000024, 0x00000021, 0x00000023, 0x0003003e, 0x00000008, 0x00000024, 0x000200f9, 0x00000020,
++    0x000200f8, 0x00000020, 0x0004003d, 0x00000006, 0x0000002b, 0x00000008, 0x00050041, 0x0000000e,
++    0x0000002c, 0x0000000b, 0x00000011, 0x0004003d, 0x00000006, 0x0000002d, 0x0000002c, 0x00070050,
++    0x00000009, 0x0000002f, 0x0000002b, 0x0000002d, 0x0000001c, 0x0000002e, 0x00050041, 0x00000030,
++    0x00000031, 0x00000028, 0x0000002a, 0x0003003e, 0x00000031, 0x0000002f, 0x00050041, 0x0000000e,
++    0x00000033, 0x0000000b, 0x0000000d, 0x0004003d, 0x00000006, 0x00000034, 0x00000033, 0x00050041,
++    0x0000000e, 0x00000035, 0x0000000b, 0x00000011, 0x0004003d, 0x00000006, 0x00000036, 0x00000035,
++    0x00050085, 0x00000006, 0x00000037, 0x00000034, 0x00000036, 0x00050041, 0x0000000e, 0x00000038,
++    0x0000000b, 0x00000015, 0x0004003d, 0x00000006, 0x00000039, 0x00000038, 0x00050081, 0x00000006,
++    0x0000003a, 0x00000037, 0x00000039, 0x00070050, 0x00000009, 0x0000003b, 0x0000003a, 0x0000003a,
++    0x0000003a, 0x0000003a, 0x0003003e, 0x00000032, 0x0000003b, 0x000100fd, 0x00010038,
++};
++static void pp_ids(const uint32_t *w, size_t n, unsigned *c, unsigned max) {
++    for (size_t i = 5; i < n; i += w[i] >> 16) if (w[i] == ((3u << 16) | 71u) && w[i+2] == 42 && w[i+1] < max) c[w[i+1]]++;
++}
+ static int validate(const uint32_t *w, size_t n, const char *tag) {
+     char path[256]; snprintf(path, sizeof path, "/tmp/t_spvpatch_%d.spv", (int)getpid());
+     FILE *f = fopen(path, "wb"); if (!f) return 0; fwrite(w, 4, n, f); fclose(f);
+@@ -301,6 +379,29 @@ int main(void) {
+             free(patched);
+         }
+     }
++    {   // PEANUTS: precise positions
++        size_t na = sizeof PP_A / 4, nbw = sizeof PP_B / 4, pn = 0;
++        uint32_t *p = vka_spv_precise_pos(PP_A, na, 0, &pn);
++        CHECK(p && pn == na + 9, "precise positions: three operations of the position (%zu words)", pn);
++        if (p) {
++            unsigned c[64] = {0}; pp_ids(p, pn, c, 64);
++            CHECK(c[18] == 1 && c[19] == 1 && c[20] == 1 && !c[25] && !c[26], "precise positions: through the Function variable and the bit-casts, not the colour");
++            CHECK(!vka_spv_precise_pos(p, pn, 0, &na), "precise positions are idempotent"); na = sizeof PP_A / 4;
++            if (val) CHECK(validate(p, pn, "precise positions"), "valid precise positions SPIR-V");
++            free(p);
++        }
++        p = vka_spv_precise_pos(PP_A, na, 1, &pn);
++        CHECK(p && pn == na + 15, "precise everything: the five operations");
++        free(p);
++        p = vka_spv_precise_pos(PP_B, nbw, 0, &pn);
++        CHECK(p && pn == nbw + 9, "precise positions through gl_PerVertex (%zu words)", pn);
++        if (p) {
++            unsigned c[128] = {0}; pp_ids(p, pn, c, 128);
++            CHECK(c[20] == 1 && c[24] == 1 && c[36] == 1 && !c[55] && !c[58], "precise positions: both stores into r, not the colour");
++            if (val) CHECK(validate(p, pn, "precise positions (gl_PerVertex)"), "valid precise positions SPIR-V (gl_PerVertex)");
++            free(p);
++        }
++    }
+     uint32_t *o = vka_spv_vin_retype(SPV_TRI_VERT, n, 1, 2, &on, err, sizeof err);
+     CHECK(o, "selftest vertex shader not rewritten: %s", err);
+     if (o) {
+diff --git a/docs/advanced_settings.tsv b/docs/advanced_settings.tsv
+index 1f138f19..2cb9cb88 100644
+--- a/docs/advanced_settings.tsv
++++ b/docs/advanced_settings.tsv
+@@ -661,6 +661,7 @@ DM_VK_POOL_EAGER	developer	Memory			text			both
+ DM_VK_POOL_FB	developer	Memory			text			both						
+ DM_VK_POOL_FB_EARLY	developer	Diagnostics			text			both						
+ DM_VK_POOL_SLOT_BIND	developer	Diagnostics			text			both						
++DM_VK_PRECISE	advanced	Graphics	Exact geometry	Surfaces flicker or z-fight (shadows, decals, crowds, terrain), in any game	choice	Positions=1;Everything=2;Off=0	Positions only	both	Everything is slower: try it only if Positions still flickers					
+ DM_VK_PREFAULT	developer	Diagnostics			text			both						
+ DM_VK_PRESENT_DEADLINE	developer	Performance			text			both						
+ DM_VK_PRESENT_GATE_WAIT	developer	Performance			text		30 ms with Turnip, 0 (off) with other drivers	both						
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+index 759f4cd3..0e633e6e 100644
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -659,6 +659,7 @@ DM_VK_POOL_EAGER	switch	`1` (Android, live, default 0) before taking the texture
+ DM_VK_POOL_FB	switch	`0` (Android, restart, default 1) the GPU no longer reports the texture IDs shaders read through the texture pool: every module made gets code that sets a bit per ID it reads there (`vka_spvpatch.c vka_spv_pool_fb`, a bitmap at set 2 binding 0), read back after each submission (`vka_tex.c` "Texture pool reads"), so a texture read only through the pool is made when first read and kept while read; with `0` such a texture reads zeros, as in 0.2.2-0.2.7 ([rendering.md](reference/rendering.md#textures-read-only-through-the-pool-were-never-made-android))
+ DM_VK_POOL_FB_EARLY	diagnostic	`0` (Android, read when a module is made, default 1) no pixel module that reports its pool reads gets EarlyFragmentTests; its depth and stencil tests then run after shading (its stores would otherwise run for fragments the test kills), slower where the test culls much
+ DM_VK_POOL_SLOT_BIND	diagnostic	`1` (Android, live, off) a direct texture or image binding writes its own view (its shape and class) into the pool table's slot, as before 2026-11-10; by default a slot holds the texture's own view and is written only when that changes (`vka_tex.c` "What each slot of the pool tables holds"): an A/B for Mario Kart World's lost device with GPU waits on
++DM_VK_PRECISE	switch	`0` / `1` / `2` (Android, restart, default `1` on every driver) `1` marks every operation that feeds a vertex, tessellation, geometry or mesh shader's position, clip or cull distance NoContraction at module load, so the host compiler cannot fuse a multiply and an add in one pipeline and not in another (the relaxed translation's last-bit position differences: z-fighting and flicker between passes, in any game); `2` marks every float operation of every stage (an exact translation without a re-port, slower); `0` off. The log's `precise positions` line counts modules and operations [PEANUTS]
+ DM_VK_PREFAULT	diagnostic	`0` (Android, restart, on) placed maps are not faulted in after placing; a diagnostic to measure whether the driver needs it
+ DM_VK_PRESENT_DEADLINE	switch	`0` (Android, live, default on) ignores the current display's reported queue lead when choosing desired presentation targets; diagnostic comparison only. On uses Display.getPresentationDeadlineNanos so a future timestamp is also reachable by the compositor. Does not change GPU work or global refresh settings. [PEANUTS]
+ DM_VK_PRESENT_GATE_WAIT	switch	`=<ms>` (Android, live; 30 on Turnip, 0 = off on other drivers) the longest a present waits until no gate is pending, so its copy is not held back in the driver's queue behind gated work while Android already shows the image (tearing and frames out of order on Turnip); `0` presents at once, as before, and the log's `present:` line counts the frames that went on with a gate pending
+-- 
+2.43.0
+

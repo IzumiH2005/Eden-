@@ -82,6 +82,15 @@ Les fichiers cas que l'index nomme mais que le jeu n'a pas (une langue de commen
 `commentaryfull_dut_nl`) sont laissés de côté et listés dans `missing.txt` du kit ; une erreur du moteur reste affichée
 comme échec, avec sa ligne `[RED]` (patch 0008).
 
+**Positions exactes, contre le clignotement** (patch 0009, tous les jeux, tous les pilotes) : les shaders sont traduits
+en précision relâchée, si bien que le compilateur du pilote peut fusionner une multiplication et une addition (FMA)
+dans un pipeline et pas dans un autre ; la même géométrie, dessinée par deux passes, n'a alors plus tout à fait la
+même profondeur (z-fighting, ombres et décors qui clignotent). Au chargement de chaque module, Nova marque
+`NoContraction` toutes les opérations qui mènent à la position, au clip et au cull des shaders de sommets, de
+tessellation, de géométrie et de mesh. Pas besoin de refaire la préparation. `DM_VK_PRECISE` (Advanced › Exact
+geometry) : `1` par défaut, `2` toutes les opérations de tous les stades (traduction exacte, plus lent), `0` coupé.
+La ligne `precise positions` du journal compte les modules touchés.
+
 ## Installer et récupérer ses jeux
 
 1. Installer `peanuts-nova-0.1.9-a56.apk`, ouvrir **Peanuts Nova** et accorder l'accès à tous les fichiers.
