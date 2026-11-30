@@ -1,0 +1,53 @@
+From 3c1be54fea2f7dfc4966fd67d567726d4d09b66d Mon Sep 17 00:00:00 2001
+From: nova <nova@localhost>
+Date: Mon, 30 Nov 2026 05:58:30 +0000
+Subject: [PATCH 6/6] aco/xclipse: dual-source PS epilog exports for the
+ GFX10.3 SX
+
+The PS epilog chose the GFX11 dual-source layout (lane-interleaved colors to
+MRT+21/22) from the ISA level. Xclipse runs the GFX11 ISA in front of a
+GFX10.3 SX, which has no such targets: the second color was dropped and
+dual-source blended draws compiled with an epilog (GPL fast link, shader
+objects, dynamic blend state) came out transparent or with wrong colors.
+Use the hardware level, like ac_nir_lower_ps_late does for monolithic
+shaders; same for the null export.
+---
+ .../aco_select_ps_epilog.cpp                      | 15 ++++++++++++---
+ 1 file changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/src/amd/compiler/instruction_selection/aco_select_ps_epilog.cpp b/src/amd/compiler/instruction_selection/aco_select_ps_epilog.cpp
+index 27e516f..65de03c 100644
+--- a/src/amd/compiler/instruction_selection/aco_select_ps_epilog.cpp
++++ b/src/amd/compiler/instruction_selection/aco_select_ps_epilog.cpp
+@@ -361,8 +361,10 @@ create_fs_null_export(isel_context* ctx)
+     */
+ 
+    Builder bld(ctx->program, ctx->block);
+-   /* GFX11 doesn't support NULL exports, and MRT0 should be exported instead. */
+-   unsigned dest = ctx->options->gfx_level >= GFX11 ? V_008DFC_SQ_EXP_MRT : V_008DFC_SQ_EXP_NULL;
++   /* GFX11 doesn't support NULL exports, and MRT0 should be exported instead. The SX decides:
++    * Xclipse (GFX11 ISA, GFX10.3 SX) takes NULL, as the monolithic path emits. */
++   unsigned dest =
++      ctx->options->compiler_info->gfx_level >= GFX11 ? V_008DFC_SQ_EXP_MRT : V_008DFC_SQ_EXP_NULL;
+    bld.exp(aco_opcode::exp, Operand(v1), Operand(v1), Operand(v1), Operand(v1),
+            /* enabled_mask */ 0, dest, /* compr */ false, /* done */ true, /* vm */ true);
+ 
+@@ -481,7 +483,14 @@ select_ps_epilog(Program* program, void* pinfo, ac_shader_config* config,
+          mrts[1].target++;
+       }
+ 
+-      if (ctx.options->gfx_level >= GFX11 && einfo->mrt0_is_dual_src) {
++      /* The dual-source layout is read by the SX, not the shader core: GFX11 interleaves both
++       * colors across lanes and exports them to MRT+21/22, GFX10.3 exports plain MRT0 and MRT1.
++       * Xclipse runs the GFX11 ISA in front of a GFX10.3 SX (compiler_info->gfx_level), where
++       * targets 21/22 do not exist: the second color was dropped and dual-source blended objects
++       * drawn through a PS epilog (GPL, shader objects, dynamic blend) came out transparent or with
++       * wrong colors. Choose the layout from the hardware level, as ac_nir_lower_ps_late does for
++       * monolithic shaders. */
++      if (ctx.options->compiler_info->gfx_level >= GFX11 && einfo->mrt0_is_dual_src) {
+          create_fs_dual_src_export_gfx11(&ctx, &mrts[0], &mrts[1]);
+       } else {
+          for (unsigned i = 0; i < mrt_num; i++)
+-- 
+2.43.0
+

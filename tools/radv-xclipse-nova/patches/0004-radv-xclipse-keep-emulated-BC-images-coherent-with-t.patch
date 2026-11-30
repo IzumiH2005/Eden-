@@ -1,0 +1,316 @@
+From de0e6e9c8140ef02529751edc3eccad26428d097 Mon Sep 17 00:00:00 2001
+From: nova <nova@localhost>
+Date: Mon, 30 Nov 2026 05:58:29 +0000
+Subject: [PATCH 4/6] radv/xclipse: keep emulated BC images coherent with their
+ raw blocks
+
+Images created BLOCK_TEXEL_VIEW_COMPATIBLE are written through uint views of
+their blocks (shader/attachment writes, copies). With plane aliasing the
+blocks were overwritten by the decoded carrier, and without it the sampled
+plane never saw those writes.
+
+- such images are no longer aliased (debug.radv_xclipse_bc_alias_all 1
+  restores the old behaviour);
+- after a barrier that ends shader or attachment writes to one of them, the
+  barrier's range is decoded again;
+- image copies between emulated BC images copy the decoded carrier block
+  by block instead of decoding again.
+---
+ src/amd/vulkan/meta/radv_meta.h           |  9 +++
+ src/amd/vulkan/meta/radv_meta_bc_decode.c | 99 +++++++++++++++++++++++
+ src/amd/vulkan/meta/radv_meta_copy.c      | 23 +++++-
+ src/amd/vulkan/radv_cmd_buffer.c          |  6 ++
+ src/amd/vulkan/radv_image.c               | 11 +++
+ src/amd/vulkan/radv_image.h               |  4 +
+ src/amd/vulkan/radv_physical_device.c     |  2 +
+ src/amd/vulkan/radv_physical_device.h     |  4 +
+ 8 files changed, 157 insertions(+), 1 deletion(-)
+
+diff --git a/src/amd/vulkan/meta/radv_meta.h b/src/amd/vulkan/meta/radv_meta.h
+index e983e26..69b8cfb 100644
+--- a/src/amd/vulkan/meta/radv_meta.h
++++ b/src/amd/vulkan/meta/radv_meta.h
+@@ -412,6 +412,15 @@ void radv_meta_decode_bc_from_buffer(struct radv_cmd_buffer *cmd_buffer, struct
+                                      uint32_t image_height_texels);
+ /* Call once after a run of radv_meta_decode_bc() calls. n_regions feeds the [BCREGIONS] log. */
+ void radv_meta_decode_bc_flush(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, uint32_t n_regions);
++/* Nova: re-decode the images of these barriers that have radv_image.xclipse_bc_redecode and whose
++ * source access is a shader or attachment write. From radv_barrier(), inside its meta section. */
++void radv_meta_bc_redecode_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count,
++                                   const VkDependencyInfo *dep_infos);
++/* Nova: copy an aliased image's carrier (plane 1) into an unaliased one's plane 1, for
++ * vkCmdCopyImage from an aliased BC image: its blocks are gone, the carrier is all there is. */
++void radv_meta_bc_copy_carrier(struct radv_cmd_buffer *cmd_buffer, struct radv_image *src_image,
++                               VkImageLayout src_layout, struct radv_image *dst_image, VkImageLayout dst_layout,
++                               const VkImageCopy2 *region);
+ 
+ void radv_meta_decode_etc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, VkImageLayout layout,
+                           const VkImageSubresourceLayers *subresource, VkOffset3D offset, VkExtent3D extent);
+diff --git a/src/amd/vulkan/meta/radv_meta_bc_decode.c b/src/amd/vulkan/meta/radv_meta_bc_decode.c
+index f53ef48..3fd8a36 100644
+--- a/src/amd/vulkan/meta/radv_meta_bc_decode.c
++++ b/src/amd/vulkan/meta/radv_meta_bc_decode.c
+@@ -1053,3 +1053,102 @@ radv_meta_decode_bc_flush(struct radv_cmd_buffer *cmd_buffer, struct radv_image
+    }
+ #endif
+ }
++
++/* Nova. See radv_image.xclipse_bc_redecode: a uint view of an unaliased emulated BC image let a
++ * compute shader or a render pass write new blocks into plane 0, which nothing samples. The
++ * barrier that makes the write visible is the first point where the driver knows it is finished,
++ * and the app must issue one before it samples the texture, so the decode goes there. Transfer
++ * writes are not handled here: the copy commands decode their regions already. */
++void
++radv_meta_bc_redecode_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDependencyInfo *dep_infos)
++{
++   const VkAccessFlags2 writes = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
++                                 VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
++   const VkPipelineStageFlags2 not_shader =
++      VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
++      VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT |
++      VK_PIPELINE_STAGE_2_RESOLVE_BIT;
++
++   for (uint32_t d = 0; d < dep_count; d++) {
++      for (uint32_t i = 0; i < dep_infos[d].imageMemoryBarrierCount; i++) {
++         const VkImageMemoryBarrier2 *b = &dep_infos[d].pImageMemoryBarriers[i];
++         VK_FROM_HANDLE(radv_image, image, b->image);
++
++         if (!image || !image->xclipse_bc_redecode || !(b->srcAccessMask & writes) ||
++             !(b->srcStageMask & ~not_shader) || b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
++             b->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED)
++            continue;
++
++         /* The decode reads plane 0 through the texture cache, after the app's write. */
++         cmd_buffer->state.flush_bits |=
++            AC_BARRIER_SYNC_CS | AC_BARRIER_SYNC_PS |
++            radv_dst_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++                                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, 0, image, NULL);
++
++         const VkImageSubresourceRange *r = &b->subresourceRange;
++         const uint32_t levels = vk_image_subresource_level_count(&image->vk, r);
++         const uint32_t layers = vk_image_subresource_layer_count(&image->vk, r);
++         for (uint32_t l = 0; l < levels; l++) {
++            const uint32_t mip = r->baseMipLevel + l;
++            const VkImageSubresourceLayers sub = {
++               .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++               .mipLevel = mip,
++               .baseArrayLayer = r->baseArrayLayer,
++               .layerCount = layers,
++            };
++            const VkExtent3D ext = {
++               .width = u_minify(image->vk.extent.width, mip),
++               .height = u_minify(image->vk.extent.height, mip),
++               .depth = u_minify(image->vk.extent.depth, mip),
++            };
++            radv_meta_decode_bc(cmd_buffer, image, b->newLayout, &sub, (VkOffset3D){0, 0, 0}, ext);
++         }
++         radv_meta_decode_bc_flush(cmd_buffer, image, levels);
++         AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_KILL", "[BCREDECODE] %ux%u fmt=%u mips %u+%u layers %u+%u", image->vk.extent.width,
++                   image->vk.extent.height, image->vk.format, r->baseMipLevel, levels, r->baseArrayLayer, layers);
++      }
++   }
++}
++
++void
++radv_meta_bc_copy_carrier(struct radv_cmd_buffer *cmd_buffer, struct radv_image *src_image, VkImageLayout src_layout,
++                          struct radv_image *dst_image, VkImageLayout dst_layout, const VkImageCopy2 *region)
++{
++   const uint32_t bs = vk_format_get_blocksize(dst_image->planes[1].format);
++   const VkFormat fmt = vk_format_for_size(bs);
++   const uint32_t bw = vk_format_get_blockwidth(src_image->vk.format);
++   const uint32_t bh = vk_format_get_blockheight(src_image->vk.format);
++
++   struct radv_meta_blit2d_surf b_src = {
++      .bs = bs,
++      .format = fmt,
++      .image = src_image,
++      .level = region->srcSubresource.mipLevel,
++      .layer = region->srcSubresource.baseArrayLayer,
++      .aspect_mask = VK_IMAGE_ASPECT_PLANE_1_BIT,
++      .current_layout = src_layout,
++   };
++   struct radv_meta_blit2d_surf b_dst = b_src;
++   b_dst.image = dst_image;
++   b_dst.level = region->dstSubresource.mipLevel;
++   b_dst.layer = region->dstSubresource.baseArrayLayer;
++   b_dst.current_layout = dst_layout;
++
++   const VkOffset3D src_off = {region->srcOffset.x / bw, region->srcOffset.y / bh, 0};
++   const VkOffset3D dst_off = {region->dstOffset.x / bw, region->dstOffset.y / bh, 0};
++   const VkExtent3D ext = {DIV_ROUND_UP(region->extent.width, bw), DIV_ROUND_UP(region->extent.height, bh), 1};
++
++   uint32_t layer_count = vk_image_subresource_layer_count(&src_image->vk, &region->srcSubresource);
++   if (src_image->vk.image_type == VK_IMAGE_TYPE_3D) {
++      b_src.layer = region->srcOffset.z;
++      layer_count = region->extent.depth;
++   }
++   if (dst_image->vk.image_type == VK_IMAGE_TYPE_3D)
++      b_dst.layer = region->dstOffset.z;
++
++   for (uint32_t l = 0; l < layer_count; l++) {
++      radv_meta_image_to_image_cs(cmd_buffer, &b_src, &b_dst, &src_off, &dst_off, &ext);
++      b_src.layer++;
++      b_dst.layer++;
++   }
++}
+diff --git a/src/amd/vulkan/meta/radv_meta_copy.c b/src/amd/vulkan/meta/radv_meta_copy.c
+index fc03afc..947d3cb 100644
+--- a/src/amd/vulkan/meta/radv_meta_copy.c
++++ b/src/amd/vulkan/meta/radv_meta_copy.c
+@@ -973,6 +973,21 @@ gfx_or_compute_copy_image(struct radv_cmd_buffer *cmd_buffer, struct radv_image
+    }
+ }
+ 
++/* Nova. From an aliased emulated BC image, plane 0 holds the carrier, not the BC blocks: copied into
++ * an unaliased one and decoded there, it is read as BC (garbage or magenta). The carrier is copied
++ * plane 1 to plane 1 instead, and that region is not decoded. */
++static bool
++radv_bc_carrier_copy(const struct radv_physical_device *pdev, const struct radv_image *src_image,
++                     const struct radv_image *dst_image)
++{
++   return src_image->xclipse_bc_alias && !dst_image->xclipse_bc_alias &&
++          radv_bc_emulation_format(dst_image->vk.format) != VK_FORMAT_UNDEFINED &&
++          radv_is_format_emulated(pdev, dst_image->vk.format) && dst_image->plane_count > 1 &&
++          src_image->plane_count > 1 &&
++          vk_format_get_blocksize(src_image->planes[1].format) == vk_format_get_blocksize(dst_image->planes[1].format) &&
++          vk_format_no_srgb(src_image->planes[1].format) == vk_format_no_srgb(dst_image->planes[1].format);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ radv_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pCopyImageInfo)
+ {
+@@ -987,6 +1002,9 @@ radv_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pCopyI
+ 
+    radv_meta_begin(cmd_buffer);
+ 
++   const bool carrier_copy =
++      cmd_buffer->qf != RADV_QUEUE_TRANSFER && radv_bc_carrier_copy(pdev, src_image, dst_image);
++
+    for (unsigned r = 0; r < pCopyImageInfo->regionCount; r++) {
+       const VkImageCopy2 *region = &pCopyImageInfo->pRegions[r];
+       const VkImageAspectFlags src_aspect_mask = region->srcSubresource.aspectMask;
+@@ -1016,6 +1034,9 @@ radv_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pCopyI
+                    region->extent.width, region->extent.height, region->extent.depth);
+          gfx_or_compute_copy_image(cmd_buffer, src_image, pCopyImageInfo->srcImageLayout, dst_image,
+                                    pCopyImageInfo->dstImageLayout, region, use_compute);
++         if (carrier_copy)
++            radv_meta_bc_copy_carrier(cmd_buffer, src_image, pCopyImageInfo->srcImageLayout, dst_image,
++                                      pCopyImageInfo->dstImageLayout, region);
+       }
+    }
+ 
+@@ -1052,7 +1073,7 @@ radv_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pCopyI
+                 * is; a decode would read it as the source format. The extent is the destination's, in
+                 * texels: from an uncompressed source (a GPU BC encoder's uint image, one texel per
+                 * block) the region counts blocks, and passing it as is decoded 1/16 of the area. */
+-               if (!(dst_image->xclipse_bc_alias && src_image->xclipse_bc_alias))
++               if (!(dst_image->xclipse_bc_alias && src_image->xclipse_bc_alias) && !carrier_copy)
+                   radv_meta_decode_bc(cmd_buffer, dst_image, pCopyImageInfo->dstImageLayout,
+                                       &pCopyImageInfo->pRegions[r].dstSubresource,
+                                       pCopyImageInfo->pRegions[r].dstOffset, dst_extent);
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index 06d2f0b..95ca82e 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -17593,6 +17593,12 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+       }
+    }
+ 
++   /* Nova: shader or attachment writes into an emulated BC image through a block-texel view
++    * reached plane 0 only; decode the barrier's range again so the sampled plane follows. */
++   if (radv_device_physical(device)->emulate_bc && cmd_buffer->qf != RADV_QUEUE_TRANSFER &&
++       !cmd_buffer->state.render.active && !inside_meta_op)
++      radv_meta_bc_redecode_barrier(cmd_buffer, dep_count, dep_infos);
++
+    if (!inside_meta_op)
+       radv_meta_end(cmd_buffer);
+ 
+diff --git a/src/amd/vulkan/radv_image.c b/src/amd/vulkan/radv_image.c
+index 18052c9..1cdf4fa 100644
+--- a/src/amd/vulkan/radv_image.c
++++ b/src/amd/vulkan/radv_image.c
+@@ -1238,6 +1238,10 @@ radv_xclipse_bc_can_alias(const struct radv_physical_device *pdev, const struct
+                       image->vk.format == VK_FORMAT_BC5_SNORM_BLOCK) &&
+                      vk_format_get_blocksize(radv_bc_emulation_format(image->vk.format)) ==
+                         vk_format_get_blocksize(image->vk.format));
++   /* Nova: a block-texel view reads or writes plane 0 as BC blocks (a GPU BC encoder, a copy to or
++    * from a uint image); aliased, plane 0 holds the carrier and such a view sees garbage. */
++   if ((image->vk.create_flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) && !pdev->xclipse_bc_alias_all)
++      return false;
+    if (!((pdev->xclipse_bc5_alias && eac) || (pdev->xclipse_bc7_alias && bc7)) ||
+        !radv_is_format_emulated(pdev, image->vk.format) || image->disjoint || create_info->bo_metadata ||
+        (image->vk.create_flags & VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR))
+@@ -1320,6 +1324,7 @@ radv_image_create_layout(struct radv_device *device, struct radv_image_create_in
+ 
+    unsigned plane_count = radv_get_internal_plane_count(pdev, image->vk.format);
+    image->xclipse_bc_alias = false;
++   image->xclipse_bc_redecode = false;
+    for (unsigned plane = 0; plane < plane_count; ++plane) {
+       struct ac_surf_info info = image_info;
+       uint64_t offset;
+@@ -1420,6 +1425,12 @@ radv_image_create_layout(struct radv_device *device, struct radv_image_create_in
+       image->planes[plane].format = radv_image_get_plane_format(pdev, image, plane);
+    }
+ 
++   image->xclipse_bc_redecode = plane_count > 1 && !image->xclipse_bc_alias && pdev->emulate_bc &&
++                                radv_bc_emulation_format(image->vk.format) != VK_FORMAT_UNDEFINED &&
++                                radv_is_format_emulated(pdev, image->vk.format) &&
++                                (image->vk.create_flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) &&
++                                (image->vk.usage & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
++
+    image->tc_compatible_cmask = radv_image_has_cmask(image) && radv_use_tc_compat_cmask_for_image(device, image);
+ 
+    if (pdev->info.gfx_level >= GFX10 && pdev->info.gfx_level < GFX12)
+diff --git a/src/amd/vulkan/radv_image.h b/src/amd/vulkan/radv_image.h
+index 23c638f..bcf3711 100644
+--- a/src/amd/vulkan/radv_image.h
++++ b/src/amd/vulkan/radv_image.h
+@@ -74,6 +74,10 @@ struct radv_image {
+    bool disjoint;
+    /* Xclipse (pdev->xclipse_bc5_alias): the emulated plane 1 lives in plane 0's memory. */
+    bool xclipse_bc_alias;
++   /* Nova: emulated BC image, not aliased, that a shader or a render pass can write through a
++    * block-texel (uint) view. Such a write changes plane 0 only: radv_barrier() decodes the range
++    * again into plane 1 when a barrier makes the write visible. */
++   bool xclipse_bc_redecode;
+    /* Xclipse: a mutable BC6H image that may also be viewed as the other BC6H format (a D3D11
+     * BC6H_TYPELESS texture through DXVK is a BC6H_UFLOAT image with BC6H_SFLOAT views) gets a hidden
+     * image holding the blocks decoded as that format: the same bits are different values as UF16
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index 27c2346..5f473bb 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -3150,6 +3150,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+       pdev->emulate_bc && !radv_xclipse_flag_off("RADV_XCLIPSE_BC5_ALIAS", "radv_xclipse_bc5_alias");
+    pdev->xclipse_bc7_alias =
+       pdev->emulate_bc && !radv_xclipse_flag_off("RADV_XCLIPSE_BC7_ALIAS", "radv_xclipse_bc7_alias");
++   pdev->xclipse_bc_alias_all = radv_xclipse_flag("RADV_XCLIPSE_BC_ALIAS_ALL", "radv_xclipse_bc_alias_all");
+    pdev->xclipse_dcc = pdev->info.gfx11_shader_core && !radv_xclipse_flag_off("RADV_XCLIPSE_DCC", "radv_xclipse_dcc");
+    pdev->xclipse_dcc_small =
+       pdev->xclipse_dcc && !radv_xclipse_flag_off("RADV_XCLIPSE_DCC_SMALL", "radv_xclipse_dcc_small");
+@@ -3171,6 +3172,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+       pdev->emulate_bc && !radv_xclipse_flag_off("RADV_XCLIPSE_BC5_ALIAS", "radv_xclipse_bc5_alias");
+    pdev->xclipse_bc7_alias =
+       pdev->emulate_bc && !radv_xclipse_flag_off("RADV_XCLIPSE_BC7_ALIAS", "radv_xclipse_bc7_alias");
++   pdev->xclipse_bc_alias_all = radv_xclipse_flag("RADV_XCLIPSE_BC_ALIAS_ALL", "radv_xclipse_bc_alias_all");
+    pdev->emulate_astc = pdev->drirc.features.require_astc;
+ #endif
+ 
+diff --git a/src/amd/vulkan/radv_physical_device.h b/src/amd/vulkan/radv_physical_device.h
+index 31d7934..821a641 100644
+--- a/src/amd/vulkan/radv_physical_device.h
++++ b/src/amd/vulkan/radv_physical_device.h
+@@ -152,6 +152,10 @@ struct radv_physical_device {
+    /* The same for BC7_UNORM / BC7_SRGB and their BC3 carrier: half the memory (a fifth for sRGB on its
+     * old RGBA8 plane). RADV_XCLIPSE_BC7_ALIAS=0 or setprop debug.radv_xclipse_bc7_alias 0 turns it off. */
+    bool xclipse_bc7_alias;
++   /* Nova: images made BLOCK_TEXEL_VIEW_COMPATIBLE (uint views of the raw blocks) are kept
++    * unaliased, their plane 0 must hold real BC data. RADV_XCLIPSE_BC_ALIAS_ALL=1 or
++    * setprop debug.radv_xclipse_bc_alias_all 1 aliases them anyway (radv-xclipse behaviour). */
++   bool xclipse_bc_alias_all;
+    /* Xclipse: DCC on colour targets; RADV_XCLIPSE_DCC=0 / debug.radv_xclipse_dcc 0 turns it off. */
+    bool xclipse_dcc;
+    /* Xclipse: DCC also for colour targets of 512x512 and less (debug.radv_xclipse_dcc_small 0 = off). */
+-- 
+2.43.0
+

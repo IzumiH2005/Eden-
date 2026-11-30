@@ -1,0 +1,123 @@
+From 3cc172212a45bd5739dafc0131a8aa5dc1dfcbca Mon Sep 17 00:00:00 2001
+From: nova <nova@localhost>
+Date: Mon, 30 Nov 2026 05:58:30 +0000
+Subject: [PATCH 5/6] radv/xclipse: order host writes before each submission
+
+The kernel maps every BO write-combined and the GPU is not coherent with the
+CPU caches. A write made on one core (descriptor, uniform, vertex data) could
+still sit in that core's write-combine buffer when another core submitted the
+command stream that reads it: one-frame flashes, particles and objects that
+blink.
+
+Before each submit, membarrier(PRIVATE_EXPEDITED) drains the write buffers of
+every core running the process, then dsb sy on the submitting core.
+debug.radv_xclipse_hostsync: 2 (default) membarrier + dsb, 1 dsb only, 0 off.
+---
+ src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c | 77 +++++++++++++++++++
+ 1 file changed, 77 insertions(+)
+
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+index d086a1f..5260d37 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+@@ -8,6 +8,9 @@
+ #include <assert.h>
+ #include "ac_xclipse_log.h"
+ #include <libsync.h>
++#include <linux/membarrier.h>
++#include <sys/syscall.h>
++#include <unistd.h>
+ #include <pthread.h>
+ #include <sys/system_properties.h>
+ #include <stdlib.h>
+@@ -2031,6 +2034,78 @@ radv_xclipse_pace_end(struct radv_amdgpu_ctx *ctx, const struct radv_amdgpu_cs_r
+    p->count = signal_point;
+ }
+ 
++
++/* Nova: host writes to mapped memory reach the GPU before the submit that uses them.
++ * Every BO is write-combined on the Xclipse (Normal non-cacheable). A thread that wrote a mapped
++ * buffer and handed the work to another thread through a mutex orders its writes only for the
++ * other CPUs (inner shareable); the GPU is outside that domain. The ioctl's own barriers run on
++ * the submitting CPU, so writes still sitting in another CPU's write buffer can arrive after the
++ * GPU has read the memory: stale vertices, particles, constants, flashes for one frame.
++ * Reported upstream (radv-xclipse #35: correct output when the app is pinned to one core).
++ * MEMBARRIER_CMD_PRIVATE_EXPEDITED makes every CPU running a thread of this process take a barrier
++ * before the submit (ART registers and uses it in every app process); dsb sy completes the
++ * submitting CPU's own writes.
++ * RADV_XCLIPSE_HOSTSYNC / debug.radv_xclipse_hostsync: 0 off, 1 dsb only, 2 (default) both. */
++static int radv_xclipse_hostsync_mode;
++
++static void
++radv_xclipse_hostsync_init(void)
++{
++   const char *e = getenv("RADV_XCLIPSE_HOSTSYNC");
++   if (e && !*e)
++      e = NULL;
++#ifdef __ANDROID__
++   char v[PROP_VALUE_MAX] = {0};
++   int mode = e ? atoi(e) : (__system_property_get("debug.radv_xclipse_hostsync", v) > 0 ? atoi(v) : 2);
++#else
++   int mode = e ? atoi(e) : 2;
++#endif
++   const char *mb = "unused";
++#if defined(__NR_membarrier)
++   if (mode >= 2) {
++      const long cmds = syscall(__NR_membarrier, MEMBARRIER_CMD_QUERY, 0);
++      if (cmds < 0 || !(cmds & MEMBARRIER_CMD_PRIVATE_EXPEDITED)) {
++         mode = 1;
++         mb = "not supported";
++      } else if (syscall(__NR_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0) != 0) {
++         mode = 1;
++         mb = "register failed";
++      } else {
++         mb = "private expedited";
++      }
++   }
++#else
++   if (mode >= 2) {
++      mode = 1;
++      mb = "no syscall";
++   }
++#endif
++   radv_xclipse_hostsync_mode = mode;
++   AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[ARM] hostsync=%d membarrier=%s (%s)", mode, mb,
++                   e ? "env" : "prop/default");
++}
++
++static inline void
++radv_xclipse_hostsync(const struct radv_amdgpu_winsys *ws)
++{
++   static pthread_once_t once = PTHREAD_ONCE_INIT;
++
++   if (ws->info.pci_id != 0x73a0)
++      return;
++   pthread_once(&once, radv_xclipse_hostsync_init);
++   if (!radv_xclipse_hostsync_mode)
++      return;
++#if defined(__NR_membarrier)
++   if (radv_xclipse_hostsync_mode >= 2)
++      syscall(__NR_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0);
++#endif
++#if defined(__aarch64__)
++   __asm__ volatile("dsb sy" ::: "memory");
++#else
++   __sync_synchronize();
++#endif
++}
++
+ static VkResult
+ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request *request,
+                       struct radv_winsys_sem_info *sem_info)
+@@ -2180,6 +2255,8 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
+    const bool xperf = vk_xclipse_perf_enabled();
+    const uint64_t xperf_t0 = xperf ? os_time_get_nano() : 0;
+ 
++   radv_xclipse_hostsync(ctx->ws);
++
+    r = 0;
+    do {
+       /* Wait 1 ms and try again. */
+-- 
+2.43.0
+

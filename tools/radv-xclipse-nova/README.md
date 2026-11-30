@@ -7,9 +7,62 @@ Build de [radv-xclipse](https://github.com/JimVulkan/radv-xclipse) **v1.9.0** (J
 > Ne fonctionne que sur un processeur Armv9.2 comme celui de l'Exynos 1580. Pour tout autre
 > téléphone, utiliser le build d'origine de radv-xclipse.
 
-Sans réglage, Nova se comporte exactement comme radv-xclipse v1.9.0, compilé plus agressivement.
-Le **profil Nova** (`debug.radv_xclipse_nova`) active les fonctions du Xclipse 540 que
-radv-xclipse laisse de côté.
+Nova corrige trois défauts de rendu de radv-xclipse (actifs par défaut, tous jeux et tous
+émulateurs, section 0) et est compilé plus agressivement. Le **profil Nova**
+(`debug.radv_xclipse_nova`, désactivé par défaut) active en plus les fonctions du Xclipse 540
+que radv-xclipse laisse de côté.
+
+## 0. Corrections de rendu (actives par défaut)
+
+| Défaut | Ce qu'on voit | Réglage |
+|---|---|---|
+| Écritures du processeur pas encore visibles du GPU | flashes d'une image, particules, foules ou objets qui clignotent | `debug.radv_xclipse_hostsync` |
+| Blending double source perdu dans les shaders compilés en morceaux | objets transparents ou invisibles, couleurs et reflets anormaux | aucun |
+| Textures BC4-BC7 émulées que le jeu modifie lui-même | textures figées, fausses ou corrompues | `debug.radv_xclipse_bc_alias_all` |
+
+### Écritures du processeur
+
+Le noyau Samsung mappe toute la mémoire du GPU en *write-combine*, et le GPU ne lit pas les
+caches du processeur. Une donnée écrite par un cœur (descripteurs, constantes, sommets) peut
+encore attendre dans le tampon d'écriture de ce cœur quand un autre cœur envoie au GPU les
+commandes qui la lisent : le GPU lit l'ancienne valeur pendant une image. Avant chaque envoi,
+Nova vide les tampons d'écriture de tous les cœurs du processus (`membarrier`), puis celui du
+cœur qui envoie (`dsb sy`). Coût : un appel système par envoi de commandes (quelques
+microsecondes), pas par dessin.
+
+`debug.radv_xclipse_hostsync` : `2` (défaut) tous les cœurs, `1` le cœur qui envoie seulement,
+`0` coupé (comportement de radv-xclipse).
+
+### Blending double source
+
+Le Xclipse exécute le jeu d'instructions RDNA3, mais l'unité qui reçoit les couleurs des
+shaders est celle de RDNA2. Le blending double source (deux couleurs par pixel : DXVK, zink et
+les émulateurs s'en servent pour des transparences et de l'éclairage) place la deuxième couleur
+à un endroit différent sur les deux générations. Quand la fin du shader de pixel est compilée à
+part (bibliothèques de pipeline, *shader objects*, blending dynamique), radv-xclipse prenait la
+place RDNA3, que l'unité RDNA2 n'a pas : la couleur était perdue. Nova prend la place RDNA2,
+comme radv-xclipse le faisait déjà pour les shaders compilés d'un bloc.
+
+### Textures BC émulées
+
+Le Xclipse n'a pas BC4-BC7 en matériel : radv-xclipse garde à côté de chaque texture une copie
+décodée, la seule que le GPU lit, et lui fait partager la mémoire des blocs d'origine. Quand un
+jeu ou un émulateur écrit lui-même dans les blocs (vues `uint` des textures créées
+`BLOCK_TEXEL_VIEW_COMPATIBLE` : compression en temps réel, transcodage), l'écriture écrasait la
+copie décodée, ou ne l'atteignait jamais. Nova :
+
+- ne fait plus partager la mémoire à ces textures-là (un peu plus de mémoire, pour elles seules) ;
+- décode à nouveau la zone écrite après chaque barrière qui termine une écriture de shader ou
+  de rendu ;
+- copie aussi la copie décodée lors d'une copie entre deux textures BC, au lieu de redécoder.
+
+`debug.radv_xclipse_bc_alias_all 1` remet le partage partout (moins de mémoire, ancien
+comportement).
+
+Vérifier dans le journal : `adb shell setprop debug.radv_xclipse_log 1`, relancer le jeu, puis
+`adb logcat -s RADV_ARM RADV_KILL`. On doit voir `[ARM] hostsync=2 membarrier=private expedited`,
+et une ligne `[BCREDECODE]` chaque fois qu'une texture BC écrite par le jeu est décodée à
+nouveau.
 
 ## 1. Mesurer d'abord : qui limite les FPS ?
 
@@ -124,6 +177,7 @@ que les autres leviers sont déjà utilisés, ou hors de portée d'un pilote Vul
 | Optimisation à l'édition de liens (LTO) | non | non : Mesa la refuse explicitement (« Building Mesa with LTO is not supported ») |
 | Processeur ciblé | `-march=armv8.2-a`, générique, tous les Exynos | `-mcpu=cortex-a720+nosve` : instructions et ordonnancement A720/A520, sans vectorisation SVE (aucun gain pour ce code, et un risque de plantage si le noyau ne l'expose pas) |
 | Profil Nova | — | `debug.radv_xclipse_nova` 1 / 2, désactivé par défaut |
+| Corrections de rendu | — | écritures du processeur, blending double source, textures BC écrites par le jeu (section 0), actives |
 
 La compilation seule réduit le coût CPU du pilote (enregistrement des commandes, compilation
 des shaders par ACO, donc un peu moins de saccades) : quelques pourcents du temps passé dans le
