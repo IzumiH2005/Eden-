@@ -1,0 +1,469 @@
+From b6e8dd624e05b49e3649f8366da60e1f9ed8447b Mon Sep 17 00:00:00 2001
+From: nova <nova@localhost>
+Date: Mon, 30 Nov 2026 09:52:03 +0000
+Subject: [PATCH] radv/xclipse: adaptive shading rate driven by measured frame
+ time
+
+debug.radv_xclipse_vrs (env RADV_XCLIPSE_VRS): off (default), 2x1, 1x2, 2x2
+(fixed coarse rate) or auto.
+
+auto runs an online A/B governor on the present-to-present interval: the
+median of 24 frames after a 6-frame settle is the robust frame time of a
+shading rate; one step coarser is kept only if it is >= 5 % faster, one step
+finer is taken back if it costs <= 4 %. Failed probes back off 15..120 s, a
+workload change (baseline off by 15 % for two windows) re-arms both
+directions, probes are at least 8 s apart and >100 ms frames are ignored.
+CPU-bound or frame-capped games show no gain and stay at 1x1, so the GPU
+never does more work than without the governor.
+
+The rate is the per-vertex force-VRS user SGPR, emitted per command buffer,
+so changing it needs no pipeline rebuild. Pixel shaders that write
+depth/stencil or memory, or that need VRS off (sample mask, interlock,
+sample shading: their DB override is not emitted on the TITAN DB remap),
+are excluded from forced coarse shading.
+---
+ src/amd/vulkan/meson.build        |   2 +
+ src/amd/vulkan/radv_android.c     |   4 +
+ src/amd/vulkan/radv_device.c      |   7 +
+ src/amd/vulkan/radv_device.h      |   5 +
+ src/amd/vulkan/radv_shader_info.c |   8 +-
+ src/amd/vulkan/radv_xclipse_vrs.c | 247 ++++++++++++++++++++++++++++++
+ src/amd/vulkan/radv_xclipse_vrs.h |  70 +++++++++
+ 7 files changed, 342 insertions(+), 1 deletion(-)
+ create mode 100644 src/amd/vulkan/radv_xclipse_vrs.c
+ create mode 100644 src/amd/vulkan/radv_xclipse_vrs.h
+
+diff --git a/src/amd/vulkan/meson.build b/src/amd/vulkan/meson.build
+index 9c7d6c6..eedba6b 100644
+--- a/src/amd/vulkan/meson.build
++++ b/src/amd/vulkan/meson.build
+@@ -201,6 +201,8 @@ libradv_files = files(
+   'radv_queue.c',
+   'radv_xclipse_prof.c',
+   'radv_xclipse_prof.h',
++  'radv_xclipse_vrs.c',
++  'radv_xclipse_vrs.h',
+   'radv_queue.h',
+   'radv_radeon_winsys.h',
+   'radv_sampler.c',
+diff --git a/src/amd/vulkan/radv_android.c b/src/amd/vulkan/radv_android.c
+index c521b40..088ce50 100644
+--- a/src/amd/vulkan/radv_android.c
++++ b/src/amd/vulkan/radv_android.c
+@@ -15,6 +15,7 @@
+ #include "radv_entrypoints.h"
+ #include "radv_image.h"
+ #include "radv_physical_device.h"
++#include "radv_queue.h"
+ 
+ #if DETECT_OS_ANDROID
+ #include <vulkan/vk_android_native_buffer.h>
+@@ -283,6 +284,9 @@ radv_QueueSignalReleaseImageANDROID(VkQueue queue_h, uint32_t waitSemaphoreCount
+    vk_xclipse_perf_present();
+    u_xclipse_prof_frame();
+ 
++   VK_FROM_HANDLE(radv_queue, queue, queue_h);
++   radv_xclipse_vrs_frame(radv_queue_device(queue));
++
+    return vk_common_QueueSignalReleaseImageANDROID(queue_h, waitSemaphoreCount, pWaitSemaphores,
+                                                    image_h, pNativeFenceFd);
+ }
+diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+index ef9edaf..b068842 100644
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -1727,6 +1727,11 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
+ 
+          device->force_vrs = radv_parse_vrs_rates(vrs_rates);
+          device->force_vrs_enabled = device->force_vrs != RADV_FORCE_VRS_1x1;
++      } else if (radv_xclipse_vrs_init(device) != RADV_XCLIPSE_VRS_OFF) {
++         /* debug.radv_xclipse_vrs: fixed coarse rate, or the adaptive governor which starts at 1x1
++          * and changes device->force_vrs at runtime (the rate is a user SGPR, re-emitted per
++          * command buffer, so no pipeline has to be rebuilt when it moves). */
++         device->force_vrs_enabled = true;
+       }
+    }
+ 
+@@ -1974,6 +1979,8 @@ radv_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    if (device->xclipse_power_hold)
+       radv_xclipse_power_hold_put();
+ 
++   radv_xclipse_vrs_finish(device);
++
+    radv_destroy_device(device, pAllocator);
+ }
+ 
+diff --git a/src/amd/vulkan/radv_device.h b/src/amd/vulkan/radv_device.h
+index 19ddedc..7a9fab2 100644
+--- a/src/amd/vulkan/radv_device.h
++++ b/src/amd/vulkan/radv_device.h
+@@ -31,6 +31,8 @@
+ #include "vk_texcompress_astc.h"
+ #include "vk_texcompress_etc2.h"
+ 
++#include "radv_xclipse_vrs.h"
++
+ #define RADV_NUM_HW_CTX (RADEON_CTX_PRIORITY_REALTIME + 1)
+ 
+ struct radv_image_view;
+@@ -176,6 +178,9 @@ struct radv_device {
+    /* Xclipse: this device holds a reference on the process-wide sgpu GPU power hold. */
+    bool xclipse_power_hold;
+ 
++   /* Xclipse: adaptive shading-rate governor (radv_xclipse_vrs.c). */
++   struct radv_xclipse_vrs xclipse_vrs;
++
+    /* MSAA sample locations.
+     * The first index is the sample index.
+     * The second index is the coordinate: X, Y. */
+diff --git a/src/amd/vulkan/radv_shader_info.c b/src/amd/vulkan/radv_shader_info.c
+index c608450..c7c8098 100644
+--- a/src/amd/vulkan/radv_shader_info.c
++++ b/src/amd/vulkan/radv_shader_info.c
+@@ -926,7 +926,13 @@ gather_shader_info_fs(enum amd_gfx_level gfx_level, const nir_shader *nir,
+          (info->ps.can_discard || BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_XY) ||
+           BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_Z) ||
+           BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_W_RCP) ||
+-          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_PIXEL_COORD));
++          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_PIXEL_COORD) ||
++          /* Forced coarse shading must never change what a shader computes, only how often:
++           * - force_disable_vrs shaders rely on DB_VRS_OVERRIDE_CNTL to fall back to 1x1, which is
++           *   not emitted when the TITAN DB remap is active, so keep them out explicitly;
++           * - a shader that writes depth/stencil would broadcast one value over 2x1/2x2 pixels;
++           * - a shader with stores/atomics would run fewer times than the app expects. */
++          info->ps.force_disable_vrs || info->ps.writes_z || info->ps.writes_stencil || info->ps.writes_memory);
+    }
+ }
+ 
+diff --git a/src/amd/vulkan/radv_xclipse_vrs.c b/src/amd/vulkan/radv_xclipse_vrs.c
+new file mode 100644
+index 0000000..8d72a6e
+--- /dev/null
++++ b/src/amd/vulkan/radv_xclipse_vrs.c
+@@ -0,0 +1,247 @@
++/*
++ * Copyright © 2026 Nova contributors
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "radv_xclipse_vrs.h"
++#include "radv_device.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "util/log.h"
++#include "util/os_time.h"
++#include "util/u_atomic.h"
++
++#ifdef __ANDROID__
++#include <sys/system_properties.h>
++#endif
++
++#define VRS_SETTLE_FRAMES   6
++#define VRS_HITCH_US        100000u /* > 100 ms: loading or pause, not a steady frame */
++#define VRS_ACCEPT_PCT      5       /* coarser must be >= 5 % faster to be kept */
++#define VRS_KEEP_PCT        4       /* finer is kept if <= 4 % slower (just under the accept bar) */
++#define VRS_DRIFT_PCT       15      /* baseline moved this much since the last decision: new scene */
++#define VRS_MIN_GAP_S       8       /* minimum time between two probes, so the image does not pulse */
++#define VRS_BACKOFF_MIN_S   15
++#define VRS_BACKOFF_MAX_S   120
++#define VRS_FINER_PERIOD_S  20
++
++static const enum radv_force_vrs vrs_ladder[] = {
++   RADV_FORCE_VRS_1x1,
++   RADV_FORCE_VRS_2x1,
++   RADV_FORCE_VRS_2x2,
++};
++
++static const char *const vrs_names[] = {"1x1", "2x1", "2x2"};
++
++static const char *
++vrs_option(const char *env, const char *prop, char *buf, size_t size)
++{
++   const char *e = getenv(env);
++   if (e && e[0])
++      return e;
++#ifdef __ANDROID__
++   if (size >= PROP_VALUE_MAX && __system_property_get(prop, buf) > 0 && buf[0])
++      return buf;
++#else
++   (void)prop;
++   (void)buf;
++   (void)size;
++#endif
++   return NULL;
++}
++
++static uint32_t
++vrs_median(uint32_t *v, unsigned n)
++{
++   /* n is small (24): insertion sort. */
++   for (unsigned i = 1; i < n; i++) {
++      uint32_t x = v[i];
++      unsigned j = i;
++      for (; j > 0 && v[j - 1] > x; j--)
++         v[j] = v[j - 1];
++      v[j] = x;
++   }
++   return (v[(n - 1) / 2] + v[n / 2]) / 2;
++}
++
++static void
++vrs_set_level(struct radv_device *device, struct radv_xclipse_vrs *g, unsigned level, const char *why)
++{
++   if (g->log || level != g->level)
++      mesa_logi("radv/xclipse vrs: %s -> %s (%s, base %u us)", vrs_names[g->level], vrs_names[level], why,
++                g->base_us);
++   g->level = level;
++   p_atomic_set(&device->force_vrs, vrs_ladder[level]);
++   g->settle = VRS_SETTLE_FRAMES;
++   g->count = 0;
++}
++
++enum radv_xclipse_vrs_mode
++radv_xclipse_vrs_init(struct radv_device *device)
++{
++   struct radv_xclipse_vrs *g = &device->xclipse_vrs;
++   char buf[128] = {0};
++   char maxbuf[128] = {0};
++   char logbuf[128] = {0};
++
++   memset(g, 0, sizeof(*g));
++
++   const char *mode = vrs_option("RADV_XCLIPSE_VRS", "debug.radv_xclipse_vrs", buf, sizeof(buf));
++   if (!mode || !strcmp(mode, "off") || !strcmp(mode, "0") || !strcmp(mode, "1x1"))
++      return RADV_XCLIPSE_VRS_OFF;
++
++   const char *log = vrs_option("RADV_XCLIPSE_VRS_LOG", "debug.radv_xclipse_vrs_log", logbuf, sizeof(logbuf));
++   g->log = log && atoi(log) != 0;
++
++   if (!strcmp(mode, "auto") || !strcmp(mode, "1")) {
++      const char *max = vrs_option("RADV_XCLIPSE_VRS_MAX", "debug.radv_xclipse_vrs_max", maxbuf, sizeof(maxbuf));
++      mtx_init(&g->mtx, mtx_plain);
++      g->mode = RADV_XCLIPSE_VRS_AUTO;
++      g->max_level = (max && !strcmp(max, "2x1")) ? 1 : 2;
++      g->backoff_s = VRS_BACKOFF_MIN_S;
++      g->settle = VRS_SETTLE_FRAMES;
++      device->force_vrs = RADV_FORCE_VRS_1x1;
++      mesa_logi("radv/xclipse vrs: adaptive, ladder 1x1..%s", vrs_names[g->max_level]);
++      return RADV_XCLIPSE_VRS_AUTO;
++   }
++
++   if (!strcmp(mode, "2x2"))
++      device->force_vrs = RADV_FORCE_VRS_2x2;
++   else if (!strcmp(mode, "2x1"))
++      device->force_vrs = RADV_FORCE_VRS_2x1;
++   else if (!strcmp(mode, "1x2"))
++      device->force_vrs = RADV_FORCE_VRS_1x2;
++   else
++      return RADV_XCLIPSE_VRS_OFF;
++
++   g->mode = RADV_XCLIPSE_VRS_FIXED;
++   mesa_logi("radv/xclipse vrs: fixed %s", mode);
++   return RADV_XCLIPSE_VRS_FIXED;
++}
++
++void
++radv_xclipse_vrs_frame(struct radv_device *device)
++{
++   struct radv_xclipse_vrs *g = &device->xclipse_vrs;
++
++   if (g->mode != RADV_XCLIPSE_VRS_AUTO)
++      return;
++
++   /* Never stall a present on the governor. */
++   if (mtx_trylock(&g->mtx) != thrd_success)
++      return;
++
++   const uint64_t now = os_time_get_nano();
++   const uint64_t prev = g->last_ns;
++   g->last_ns = now;
++
++   if (!prev)
++      goto out;
++
++   const uint64_t dt_us = (now - prev) / 1000;
++
++   if (g->settle) {
++      g->settle--;
++      goto out;
++   }
++
++   if (dt_us > VRS_HITCH_US || dt_us == 0) {
++      g->count = 0;
++      goto out;
++   }
++
++   g->samples[g->count++] = (uint32_t)dt_us;
++   if (g->count < RADV_XCLIPSE_VRS_WINDOW)
++      goto out;
++
++   const uint32_t med = vrs_median(g->samples, RADV_XCLIPSE_VRS_WINDOW);
++   g->count = 0;
++
++   if (g->probe > 0) {
++      /* Probing coarser: keep only for a real gain. */
++      if ((uint64_t)med * 100 <= (uint64_t)g->base_us * (100 - VRS_ACCEPT_PCT)) {
++         g->base_us = med;
++         g->base_level = g->level;
++         g->backoff_s = VRS_BACKOFF_MIN_S;
++         g->next_coarser_ns = now; /* the next step may pay off as well */
++         g->next_finer_ns = now + (uint64_t)VRS_FINER_PERIOD_S * 1000000000ull;
++         g->probe = 0;
++         g->ref_us = med;
++         if (g->log)
++            mesa_logi("radv/xclipse vrs: keep %s (%u us)", vrs_names[g->level], med);
++      } else {
++         g->probe = 0;
++         g->ref_us = g->base_us;
++         g->next_coarser_ns = now + (uint64_t)g->backoff_s * 1000000000ull;
++         g->backoff_s = MIN2(g->backoff_s * 2, VRS_BACKOFF_MAX_S);
++         vrs_set_level(device, g, g->base_level, "no gain");
++      }
++      goto out;
++   }
++
++   if (g->probe < 0) {
++      /* Probing finer: full quality back if it costs (almost) nothing. */
++      if ((uint64_t)med * 100 <= (uint64_t)g->base_us * (100 + VRS_KEEP_PCT)) {
++         g->base_us = med;
++         g->base_level = g->level;
++         g->probe = 0;
++         g->ref_us = med;
++         g->next_coarser_ns = now + (uint64_t)g->backoff_s * 1000000000ull;
++         g->next_finer_ns = now + (uint64_t)VRS_FINER_PERIOD_S * 1000000000ull;
++         if (g->log)
++            mesa_logi("radv/xclipse vrs: finer %s is free (%u us)", vrs_names[g->level], med);
++      } else {
++         g->probe = 0;
++         g->ref_us = g->base_us;
++         g->next_finer_ns = now + (uint64_t)VRS_FINER_PERIOD_S * 1000000000ull;
++         vrs_set_level(device, g, g->base_level, "finer too slow");
++      }
++      goto out;
++   }
++
++   /* Baseline refresh at the current level, then maybe start a probe. */
++   g->base_us = med;
++   g->base_level = g->level;
++
++   /* The workload changed since the last decision (new scene, menu, resolution change): what
++    * was learnt no longer holds, so drop the backoff and re-test both directions now. */
++   const bool drifted = !g->ref_us || (uint64_t)med * 100 > (uint64_t)g->ref_us * (100 + VRS_DRIFT_PCT) ||
++                        (uint64_t)med * 100 < (uint64_t)g->ref_us * (100 - VRS_DRIFT_PCT);
++   /* Two windows in a row, so a short burst does not count as a new scene. */
++   g->drift = drifted ? MIN2(g->drift + 1, 2) : 0;
++   if (!g->ref_us || g->drift >= 2) {
++      if (g->ref_us && g->log)
++         mesa_logi("radv/xclipse vrs: workload changed (%u -> %u us)", g->ref_us, med);
++      g->ref_us = med;
++      g->drift = 0;
++      g->backoff_s = VRS_BACKOFF_MIN_S;
++      g->next_coarser_ns = now;
++      g->next_finer_ns = now;
++   }
++
++   if (now < g->last_probe_ns + (uint64_t)VRS_MIN_GAP_S * 1000000000ull)
++      goto out;
++
++   if (g->level < g->max_level && now >= g->next_coarser_ns) {
++      g->probe = 1;
++      g->last_probe_ns = now;
++      vrs_set_level(device, g, g->level + 1, "probe coarser");
++   } else if (g->level > 0 && now >= g->next_finer_ns) {
++      g->probe = -1;
++      g->last_probe_ns = now;
++      vrs_set_level(device, g, g->level - 1, "probe finer");
++   }
++
++out:
++   mtx_unlock(&g->mtx);
++}
++
++void
++radv_xclipse_vrs_finish(struct radv_device *device)
++{
++   if (device->xclipse_vrs.mode == RADV_XCLIPSE_VRS_AUTO)
++      mtx_destroy(&device->xclipse_vrs.mtx);
++}
+diff --git a/src/amd/vulkan/radv_xclipse_vrs.h b/src/amd/vulkan/radv_xclipse_vrs.h
+new file mode 100644
+index 0000000..c478a90
+--- /dev/null
++++ b/src/amd/vulkan/radv_xclipse_vrs.h
+@@ -0,0 +1,70 @@
++/*
++ * Copyright © 2026 Nova contributors
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef RADV_XCLIPSE_VRS_H
++#define RADV_XCLIPSE_VRS_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "c11/threads.h"
++
++struct radv_device;
++
++#define RADV_XCLIPSE_VRS_WINDOW 24
++
++enum radv_xclipse_vrs_mode {
++   RADV_XCLIPSE_VRS_OFF = 0,
++   RADV_XCLIPSE_VRS_FIXED,
++   RADV_XCLIPSE_VRS_AUTO,
++};
++
++/* Adaptive shading-rate governor.
++ *
++ * The GPU's peak throughput is fixed; what can change is how much work a frame asks for. Coarse
++ * shading (one pixel-shader invocation for 2x1 or 2x2 pixels) cuts the per-frame pixel work, but it
++ * only pays off when the GPU is the bottleneck. The governor finds that out by measurement rather
++ * than by guessing: it runs an online A/B experiment on the present-to-present interval.
++ *
++ *  - The robust frame time of a level is the median of a window of present intervals, taken after
++ *    a few frames have been dropped so that frames already in flight do not pollute it.
++ *  - It probes one step coarser and keeps it only if the median frame time drops by at least
++ *    accept_pct; otherwise it reverts and backs off exponentially before trying again.
++ *  - It periodically probes one step finer and stays there if the cost is within keep_pct, so the
++ *    image goes back to full rate as soon as coarse shading no longer buys anything.
++ *  - Intervals above a hitch threshold (loading screens, pauses) reset the window.
++ *  - When the baseline moves by more than a set margin since the last decision, the workload
++ *    changed: the backoff is dropped and both directions are tested again right away.
++ *
++ * A CPU-bound or frame-capped game never shows a gain, so it stays at full rate and the GPU does
++ * not run harder: the only effect of the governor is to remove work, never to add any.
++ */
++struct radv_xclipse_vrs {
++   mtx_t mtx;
++   uint8_t mode;
++   uint8_t level;      /* index into the ladder: 0 = 1x1 */
++   uint8_t max_level;
++   uint8_t base_level; /* level the baseline median was measured at */
++   int8_t probe;       /* 0: measuring baseline, +1: probing coarser, -1: probing finer */
++   bool log;
++   uint8_t drift;      /* consecutive windows away from ref_us */
++   uint8_t settle;
++   uint8_t count;
++   uint32_t samples[RADV_XCLIPSE_VRS_WINDOW];
++   uint32_t base_us;
++   uint32_t ref_us;    /* baseline at the last decision, to detect a workload change */
++   uint32_t backoff_s;
++   uint64_t last_ns;
++   uint64_t next_coarser_ns;
++   uint64_t next_finer_ns;
++   uint64_t last_probe_ns;
++};
++
++enum radv_xclipse_vrs_mode radv_xclipse_vrs_init(struct radv_device *device);
++void radv_xclipse_vrs_frame(struct radv_device *device);
++void radv_xclipse_vrs_finish(struct radv_device *device);
++
++#endif /* RADV_XCLIPSE_VRS_H */
+-- 
+2.43.0
+

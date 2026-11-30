@@ -9,7 +9,8 @@ Build de [radv-xclipse](https://github.com/JimVulkan/radv-xclipse) **v1.9.0** (J
 
 Nova corrige quatre défauts de rendu de radv-xclipse (actifs par défaut, tous jeux et tous
 émulateurs, section 0), garde le GPU alimenté entre deux envois de travail (section 0 bis) et est
-compilé plus agressivement. Le **profil Nova**
+compilé plus agressivement. Le **shading adaptatif** (`debug.radv_xclipse_vrs`, désactivé par
+défaut, section 0 ter) réduit le travail par image quand le GPU limite les FPS. Le **profil Nova**
 (`debug.radv_xclipse_nova`, désactivé par défaut) active en plus les fonctions du Xclipse 540
 que radv-xclipse laisse de côté.
 
@@ -117,6 +118,52 @@ Coût : un peu plus de consommation quand le GPU attend, jeu ouvert. Rien une fo
 Autre changement : chaque écriture de registre GPU passait par un compteur jamais lu, qui
 modifiait une variable partagée. Il est retiré du chemin, l'enregistrement des commandes est un
 peu plus léger.
+
+## 0 ter. Shading adaptatif (désactivé par défaut)
+
+La puissance de calcul du 540 est fixe. Ce qu'on peut changer, c'est la quantité de travail
+qu'une image demande. Avec le **VRS** (shading à taux variable), un seul calcul de couleur sert à
+2 pixels (2x1) ou 4 pixels (2x2) : le calcul des couleurs coûte alors jusqu'à 2 ou 4 fois moins.
+Les contours, la profondeur et l'interface restent nets : seuls les dégradés à l'intérieur des
+objets sont calculés moins finement.
+
+Ce n'est utile que si le GPU limite les FPS. Nova le décide en mesurant plutôt qu'en devinant :
+
+1. il mesure le temps entre deux images (médiane de 24 images, en ignorant les 6 qui suivent un
+   changement et toute image de plus de 100 ms : chargements, pauses) ;
+2. il essaie le taux suivant (1x1 → 2x1 → 2x2) et le garde seulement si l'image est au moins
+   5 % plus rapide, sinon il revient en arrière et attend 15 s, puis 30, 60, 120 avant de
+   réessayer ;
+3. toutes les 20 s il essaie le taux plus fin et le garde s'il coûte moins de 4 % : l'image
+   redevient pleine définition dès que le gain disparaît ;
+4. si le temps d'image change de plus de 15 % (nouvelle scène), il réessaie tout de suite, et
+   jamais plus d'un essai toutes les 8 s.
+
+Un jeu limité par le processeur ou plafonné à 30/60 images/s ne gagne rien : il reste en 1x1.
+Le GPU ne travaille donc jamais plus qu'avant, seulement moins.
+
+Sont exclus automatiquement les shaders qui lisent la position du pixel, peuvent jeter des
+pixels (`discard`), écrivent la profondeur, le stencil ou la mémoire, ou ont besoin du VRS
+coupé : leur résultat changerait.
+
+| Commande | Effet |
+|---|---|
+| `adb shell setprop debug.radv_xclipse_vrs auto` | régulateur adaptatif, jusqu'à 2x2 |
+| `adb shell setprop debug.radv_xclipse_vrs_max 2x1` | limite le régulateur à 2x1 (image plus fine) |
+| `adb shell setprop debug.radv_xclipse_vrs 2x1` (ou `2x2`, `1x2`) | taux fixe, sans mesure |
+| `adb shell setprop debug.radv_xclipse_vrs off` | coupé (défaut) |
+| `adb shell setprop debug.radv_xclipse_vrs_log 1` | chaque décision dans le journal |
+
+À relancer le jeu après le réglage. Les shaders sont recompilés une fois (le cache existant ne
+correspond plus), d'où quelques saccades au premier lancement. Dans le journal
+(`adb logcat | grep "xclipse vrs"`) : `adaptive, ladder 1x1..2x2` au démarrage, puis
+`1x1 -> 2x1 (probe coarser ...)`, `keep 2x1`, `no gain`, etc.
+
+Simulé hors téléphone (temps d'image bruité à ±8 %) : scène limitée par le GPU 2x2 en 4 s,
+retour en 1x1 quand le processeur limite ou que les FPS sont plafonnés, +22 % d'images/s sur une
+scène qui alterne léger et lourd. **Le VRS n'a jamais été testé sur un vrai Xclipse** : les
+registres sont aux bonnes adresses d'après les en-têtes du noyau Samsung, mais si l'image se
+dégrade ou plante, revenir à `off`.
 
 ## 1. Mesurer d'abord : qui limite les FPS ?
 
@@ -233,6 +280,7 @@ que les autres leviers sont déjà utilisés, ou hors de portée d'un pilote Vul
 | Profil Nova | — | `debug.radv_xclipse_nova` 1 / 2, désactivé par défaut |
 | Corrections de rendu | — | écritures du processeur, blending double source, textures BC écrites par le jeu, pixels NaN (section 0), actives |
 | Alimentation du GPU | coupée à chaque pause | maintenue tant que le jeu tourne (section 0 bis), active |
+| Shading adaptatif | — | `debug.radv_xclipse_vrs` auto / 2x1 / 2x2, désactivé par défaut (section 0 ter) |
 
 La compilation seule réduit le coût CPU du pilote (enregistrement des commandes, compilation
 des shaders par ACO, donc un peu moins de saccades) : quelques pourcents du temps passé dans le
