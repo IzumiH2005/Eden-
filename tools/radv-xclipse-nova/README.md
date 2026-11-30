@@ -8,7 +8,8 @@ Build de [radv-xclipse](https://github.com/JimVulkan/radv-xclipse) **v1.9.0** (J
 > téléphone, utiliser le build d'origine de radv-xclipse.
 
 Nova corrige quatre défauts de rendu de radv-xclipse (actifs par défaut, tous jeux et tous
-émulateurs, section 0) et est compilé plus agressivement. Le **profil Nova**
+émulateurs, section 0), garde le GPU alimenté entre deux envois de travail (section 0 bis) et est
+compilé plus agressivement. Le **profil Nova**
 (`debug.radv_xclipse_nova`, désactivé par défaut) active en plus les fonctions du Xclipse 540
 que radv-xclipse laisse de côté.
 
@@ -94,6 +95,28 @@ Vérifier dans le journal : `adb shell setprop debug.radv_xclipse_log 1`, relanc
 `adb logcat -s RADV_ARM RADV_KILL`. On doit voir `[ARM] hostsync=2 membarrier=private expedited`, `[ARM] nanfix=1`,
 et une ligne `[BCREDECODE]` chaque fois qu'une texture BC écrite par le jeu est décodée à
 nouveau.
+
+## 0 bis. GPU alimenté en continu (actif par défaut)
+
+Le noyau Samsung coupe l'alimentation du GPU entier dès qu'il n'a plus de travail (IFPO), puis la
+rallume au travail suivant en attendant activement que le GPU redémarre. Un émulateur envoie son
+travail en nombreux petits lots, séparés par du travail du processeur : le GPU s'éteint et se
+rallume plusieurs fois par image. Chaque rallumage retarde l'image, et c'est sur ce rallumage que
+des blocages complets du téléphone ont déjà été observés.
+
+Le noyau prévoit une commande pour l'empêcher (`SGPU_DRIVER_CONTROL`, maintien d'alimentation).
+Nova la prend tant que le jeu tourne et la rend à la fermeture. Le noyau la rend aussi tout seul
+si l'application plante. La limitation thermique (GVF) et le réglage de fréquence continuent de
+fonctionner normalement.
+
+Coût : un peu plus de consommation quand le GPU attend, jeu ouvert. Rien une fois le jeu fermé.
+
+`debug.radv_xclipse_power_hold 0` le coupe. Dans le journal (`adb logcat | grep "power hold"`) :
+`GPU power hold -> ok` (actif), `no IFPO` (noyau sans coupure, rien à faire) ou `refused`.
+
+Autre changement : chaque écriture de registre GPU passait par un compteur jamais lu, qui
+modifiait une variable partagée. Il est retiré du chemin, l'enregistrement des commandes est un
+peu plus léger.
 
 ## 1. Mesurer d'abord : qui limite les FPS ?
 
@@ -209,6 +232,7 @@ que les autres leviers sont déjà utilisés, ou hors de portée d'un pilote Vul
 | Processeur ciblé | `-march=armv8.2-a`, générique, tous les Exynos | `-mcpu=cortex-a720+nosve` : instructions et ordonnancement A720/A520, sans vectorisation SVE (aucun gain pour ce code, et un risque de plantage si le noyau ne l'expose pas) |
 | Profil Nova | — | `debug.radv_xclipse_nova` 1 / 2, désactivé par défaut |
 | Corrections de rendu | — | écritures du processeur, blending double source, textures BC écrites par le jeu, pixels NaN (section 0), actives |
+| Alimentation du GPU | coupée à chaque pause | maintenue tant que le jeu tourne (section 0 bis), active |
 
 La compilation seule réduit le coût CPU du pilote (enregistrement des commandes, compilation
 des shaders par ACO, donc un peu moins de saccades) : quelques pourcents du temps passé dans le
