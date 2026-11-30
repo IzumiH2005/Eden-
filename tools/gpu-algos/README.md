@@ -129,6 +129,19 @@ les compare à `vrslab.estimate` + `pick_thresh` sur 4 images, 3 valeurs de τ e
 
 Réglages et limites : [README du pilote, section 0 quater](../radv-xclipse-nova/README.md#0-quater-vrs-contenu-désactivé-par-défaut).
 
+## 2. Vigie, anti-clignotement (en cours, patch 0011 à écrire)
+
+Un détecteur mesure le clignotement sur l'image présentée : une zone qui sort, sur une ou deux images, de ce que
+montrent l'image d'avant et l'image d'après, alors que ces deux images sont d'accord entre elles. Un contrôleur
+essaie ensuite des remèdes qui ne changent pas un rendu correct, en alternant des périodes avec et sans remède. Il
+garde le moins cher de ceux qui font baisser le clignotement mesuré et l'écrit dans le journal.
+
+Le détecteur est réglé sur le banc : 60 pannes visibles sur 60 détectées, 97 fausses alertes pour 100 images
+propres, qui ne gênent pas le contrôleur puisqu'il compare des périodes entières. Le contrôleur et le patch du
+pilote restent à faire.
+
+État détaillé, chiffres et suite : [VIGIE_A_FAIRE.md](VIGIE_A_FAIRE.md).
+
 ## Reproduire
 
 ```
@@ -136,6 +149,8 @@ cd tools/gpu-algos
 python3 runvrs.py walk u-11,u-21,cas-t-0.01-x-g,cas-t-0.02-x-g,cas-t-0.04-x-g
 python3 calib.py walk
 python3 shaderport.py
+python3 runvigie.py D2-r1-k1-d.05-s1-R3-B4
+python3 vigiefeat.py D2-r1-k1-s1-R3-B4 && python3 vigieana.py && python3 vigieenergy.py
 ```
 
 Noms des variantes : `u-<11|21|12|22>` taux uniforme ; `cas-<budget>` budget fixe ; `cas-t-<τ>` seuil ; suffixes
