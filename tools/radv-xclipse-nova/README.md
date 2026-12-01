@@ -8,8 +8,8 @@ Build de [radv-xclipse](https://github.com/JimVulkan/radv-xclipse) **v1.9.0** (J
 > téléphone, utiliser le build d'origine de radv-xclipse.
 
 Nova corrige quatre défauts de rendu de radv-xclipse (actifs par défaut, tous jeux et tous
-émulateurs, section 0), garde le GPU alimenté entre deux envois de travail (section 0 bis) et est
-compilé plus agressivement. Le **shading adaptatif** (`debug.radv_xclipse_vrs`, désactivé par
+émulateurs, section 0) et est compilé plus agressivement. Le maintien de l'alimentation du GPU
+(section 0 bis) est désactivé par défaut depuis la v12. Le **shading adaptatif** (`debug.radv_xclipse_vrs`, désactivé par
 défaut, section 0 ter) réduit le travail par image quand le GPU limite les FPS ; en mode **contenu**
 (section 0 quater), il le réduit zone par zone d'après ce que montre l'image. Le **profil Nova**
 (`debug.radv_xclipse_nova`, désactivé par défaut) active en plus les fonctions du Xclipse 540
@@ -23,6 +23,19 @@ défaut). Les deux ont été compilées, mais **aucune n'a encore été testée 
 **v11** réduit de moitié le coût de Vigie : 0,1 ms par image en régime normal au lieu de 0,23 ms, en simulation.
 Il ne garde plus aucun remède trop cher et trouve le bon remède aussi vite qu'avant. Si le temps par image a monté
 depuis une mise à jour, la section 1 donne la marche à suivre pour trouver la cause.
+
+**v12** revient à des réglages prudents. Deux options actives par défaut coûtaient du temps sans gain prouvé.
+Elles deviennent optionnelles :
+
+- **Maintien de l'alimentation du GPU** (section 0 bis). Le GPU restait allumé pendant toutes les pauses. Il
+  chauffait, et la limitation thermique ne pouvait plus l'éteindre : le téléphone baissait alors plus tôt la
+  fréquence du processeur, alors que c'est le processeur qui limite un émulateur.
+- **`membarrier` avant chaque envoi** (section 0). Mesuré sur PC avec deux threads occupés : 3,5 µs par envoi
+  sans, 22,9 µs avec, et 38 % de calcul en moins sur ces threads pendant les envois. Il n'a jamais supprimé de
+  clignotement.
+
+Les corrections de rendu, les positions invariantes et les options désactivées ne changent pas. radv-xclipse
+n'a publié aucune version après la v1.9.0 : Nova part toujours de la dernière.
 
 ## 0. Corrections de rendu (actives par défaut)
 
@@ -39,11 +52,18 @@ Le noyau Samsung mappe toute la mémoire du GPU en *write-combine*, et le GPU ne
 caches du processeur. Une donnée écrite par un cœur (descripteurs, constantes, sommets) peut
 encore attendre dans le tampon d'écriture de ce cœur quand un autre cœur envoie au GPU les
 commandes qui la lisent : le GPU lit l'ancienne valeur pendant une image. Avant chaque envoi,
-Nova vide les tampons d'écriture de tous les cœurs du processus (`membarrier`), puis celui du
-cœur qui envoie (`dsb sy`). Coût : un appel système par envoi de commandes (quelques
-microsecondes), pas par dessin.
+Nova vide le tampon d'écriture du cœur qui envoie (`dsb sy`). Coût : moins d'une microseconde
+par envoi.
 
-`debug.radv_xclipse_hostsync` : `2` (défaut) tous les cœurs, `1` le cœur qui envoie seulement,
+Le mode `2` vide aussi les tampons de tous les autres cœurs du processus (`membarrier`). Il était
+actif par défaut jusqu'à la v11, et la v12 l'a rendu optionnel. Mesures sur PC (`tests/bench_submit.c`) :
+
+- l'envoi passe de 3,5 à 22,9 µs quand l'émulateur a d'autres threads occupés, et l'émulateur fait
+  ces envois pendant qu'il bloque sa file de commandes ;
+- les autres threads (recompilation ARM) sont interrompus à chaque envoi ;
+- il n'a jamais fait disparaître de clignotement.
+
+`debug.radv_xclipse_hostsync` : `1` (défaut) le cœur qui envoie, `2` tous les cœurs (`membarrier`),
 `0` coupé (comportement de radv-xclipse).
 
 ### Blending double source
@@ -103,27 +123,31 @@ masque), et les fins de shader compilées à part (bibliothèques de pipeline, q
 *shader objects*, blending dynamique) ne recevaient jamais la liste.
 
 Vérifier dans le journal : `adb shell setprop debug.radv_xclipse_log 1`, relancer le jeu, puis
-`adb logcat -s RADV_ARM RADV_KILL`. On doit voir `[ARM] hostsync=2 membarrier=private expedited`, `[ARM] nanfix=1`,
+`adb logcat -s RADV_ARM RADV_KILL`. On doit voir `[ARM] hostsync=1 membarrier=unused`, `[ARM] nanfix=1`,
 et une ligne `[BCREDECODE]` chaque fois qu'une texture BC écrite par le jeu est décodée à
 nouveau.
 
-## 0 bis. GPU alimenté en continu (actif par défaut)
+## 0 bis. GPU alimenté en continu (désactivé par défaut depuis la v12)
 
 Le noyau Samsung coupe l'alimentation du GPU entier dès qu'il n'a plus de travail (IFPO), puis la
-rallume au travail suivant en attendant activement que le GPU redémarre. Un émulateur envoie son
-travail en nombreux petits lots, séparés par du travail du processeur : le GPU s'éteint et se
-rallume plusieurs fois par image. Chaque rallumage retarde l'image, et c'est sur ce rallumage que
-des blocages complets du téléphone ont déjà été observés.
+rallume au travail suivant. Le noyau prévoit une commande pour l'empêcher (`SGPU_DRIVER_CONTROL`,
+maintien d'alimentation). Jusqu'à la v11, Nova la prenait tant que le jeu tournait.
 
-Le noyau prévoit une commande pour l'empêcher (`SGPU_DRIVER_CONTROL`, maintien d'alimentation).
-Nova la prend tant que le jeu tourne et la rend à la fermeture. Le noyau la rend aussi tout seul
-si l'application plante. La limitation thermique (GVF) et le réglage de fréquence continuent de
-fonctionner normalement.
+Le code noyau de l'A56 (s5e8855, IFPO de type *abort*) montre que ce n'était pas une bonne idée :
 
-Coût : un peu plus de consommation quand le GPU attend, jeu ouvert. Rien une fois le jeu fermé.
+- **Le rallumage est le fonctionnement normal.** radv-xclipse d'origine et le pilote Samsung le laissent faire.
+  C'est une écriture dans le contrôleur d'alimentation, suivie d'une attente du signal « prêt » du GPU (sa
+  durée réelle sur l'A56 n'a pas été mesurée). Les blocages du téléphone observés sur ce chemin concernent le
+  Xclipse 920 (S22), pas le 540.
+- **Un GPU maintenu allumé chauffe pendant toutes les pauses**, même quand il ne calcule rien.
+- **La limitation thermique (GVF) ne peut plus l'éteindre.** Elle arrête bien ses files de travail, mais le
+  GPU reste alimenté. La chaleur monte plus vite et le téléphone baisse plus tôt la fréquence du
+  processeur. Or c'est le processeur qui limite un émulateur.
+- **La fréquence du GPU n'en dépend pas.** Le réglage de fréquence compte le temps de calcul sur le temps réel,
+  pas sur le temps allumé.
 
-`debug.radv_xclipse_power_hold 0` le coupe. Dans le journal (`adb logcat | grep "power hold"`) :
-`GPU power hold -> ok` (actif), `no IFPO` (noyau sans coupure, rien à faire) ou `refused`.
+`debug.radv_xclipse_power_hold 1` le réactive, pour comparer. Dans le journal (`adb logcat | grep "power hold"`) :
+`GPU power hold -> ok` (actif), `no IFPO` (noyau sans coupure) ou `refused`. Sans la propriété, aucune ligne.
 
 Autre changement : chaque écriture de registre GPU passait par un compteur jamais lu, qui
 modifiait une variable partagée. Il est retiré du chemin, l'enregistrement des commandes est un
@@ -389,8 +413,12 @@ en lisant `fps=` dans `adb logcat -s RADV_PERF` (temps par image = 1000 / fps) :
 |---|---|---|
 | 1 | `adb shell setprop debug.radv_xclipse_vigie off` et `adb shell setprop debug.radv_xclipse_vigie_fix ""` | c'était Vigie : envoyer `adb logcat -s radv-xclipse-vigie` |
 | 2 | `adb shell setprop debug.radv_xclipse_invpos 0` (mesurer au 2ᵉ lancement) | c'étaient les positions invariantes (section 0 quinquies) |
-| 3 | `adb shell setprop debug.radv_xclipse_power_hold 0` (mesurer après 10 min de jeu) | c'était la chaleur : le GPU maintenu alimenté chauffe plus |
-| 4 | `adb shell setprop debug.radv_xclipse_hostsync 1`, puis `0` | c'était la synchronisation des écritures (section 0) |
+| 3 | `adb shell setprop debug.radv_xclipse_nanfix 0` | c'était le nettoyage des NaN (section 0) : environ 2,5 % de calcul en plus sur les cibles 16 bits |
+| 4 | `adb shell setprop debug.radv_xclipse_hostsync 0` | c'était la synchronisation des écritures (section 0) |
+
+À l'inverse, pour vérifier que la v12 a raison de les couper, on peut réactiver les deux anciennes options :
+`adb shell setprop debug.radv_xclipse_power_hold 1` (à mesurer après 10 minutes de jeu) et
+`adb shell setprop debug.radv_xclipse_hostsync 2`. Si une ligne `fps=` monte avec l'une d'elles, il faut me le dire.
 | 5 | `adb shell setprop debug.radv_xclipse_vrs off` et `adb shell setprop debug.radv_xclipse_nova ""` | c'était le shading adaptatif ou le profil Nova |
 
 Une fois le coupable trouvé, on remet les autres réglages à leur valeur par défaut avec `adb shell setprop <nom> ""`.
@@ -485,7 +513,8 @@ que les autres leviers sont déjà utilisés, ou hors de portée d'un pilote Vul
 | Processeur ciblé | `-march=armv8.2-a`, générique, tous les Exynos | `-mcpu=cortex-a720+nosve` : instructions et ordonnancement A720/A520, sans vectorisation SVE (aucun gain pour ce code, et un risque de plantage si le noyau ne l'expose pas) |
 | Profil Nova | — | `debug.radv_xclipse_nova` 1 / 2, désactivé par défaut |
 | Corrections de rendu | — | écritures du processeur, blending double source, textures BC écrites par le jeu, pixels NaN (section 0), actives |
-| Alimentation du GPU | coupée à chaque pause | maintenue tant que le jeu tourne (section 0 bis), active |
+| Alimentation du GPU | coupée à chaque pause | pareil depuis la v12 ; `debug.radv_xclipse_power_hold 1` la maintient (section 0 bis) |
+| Synchronisation avant envoi | — | `dsb sy` du cœur qui envoie (v12) ; `debug.radv_xclipse_hostsync 2` ajoute `membarrier` |
 | Shading adaptatif | — | `debug.radv_xclipse_vrs` auto / 2x1 / 2x2, désactivé par défaut (section 0 ter) |
 | VRS contenu | — | `debug.radv_xclipse_vrs` content / content-auto, désactivé par défaut (section 0 quater) |
 | Positions invariantes | — | `debug.radv_xclipse_invpos`, actif (section 0 quinquies, v9) |
@@ -537,7 +566,7 @@ Settings › GPU driver › Install, fichier zip). En cas de problème, effacer 
 
 `./build-nova.sh <android-ndk> [checkout radv-xclipse]` (NDK r28+, meson ≥ 1.4, ninja, mako,
 glslangValidator). Le script récupère radv-xclipse v1.9.0, applique `patches/` et écrit le zip
-dans `dist/`. La v9 et la v11 ont été compilées ainsi avec le NDK r28c et glslang 16.6.
+dans `dist/`. La v9, la v11 et la v12 ont été compilées ainsi avec le NDK r28c et glslang 16.6.
 
 `tests/test_vigie.c` construit les sept shaders de Vigie et les fait passer par le validateur de Mesa. Il se compile
 contre une construction de Mesa pour le PC (debug), en incluant `meta/radv_meta_xclipse_vigie.c` ; la marche à suivre
@@ -555,3 +584,7 @@ Les autres outils de `tests/` :
   barrières de présentation, ce qui force la compilation des shaders de Vigie par ACO. Commande :
   `LD_PRELOAD=libamdgpu_noop_drm_shim.so AMDGPU_GPU_ID=navi21 RADV_XCLIPSE_VIGIE=auto RADV_DEBUG=metashaders,asm ./aco_harness libvulkan_radeon.so 6`.
 - `test_vigie_stubs.c` contient les fonctions vides que `test_vigie.c` doit lier.
+- `bench_submit.c` mesure le coût d'un envoi de commandes (`vkQueueSubmit` puis attente), avec des threads occupés à
+  côté, comme ceux d'un émulateur. Commande : `LD_PRELOAD=libamdgpu_noop_drm_shim.so AMDGPU_GPU_ID=xclipse920
+  RADV_XCLIPSE_HOSTSYNC=<0|1|2> ./bench_submit libvulkan_radeon.so 5000 2`. Il se compile avec
+  `cc -O2 -I<mesa>/include bench_submit.c -ldl -lpthread`.

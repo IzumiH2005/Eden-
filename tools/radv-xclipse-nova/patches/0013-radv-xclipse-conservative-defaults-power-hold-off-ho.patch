@@ -1,0 +1,83 @@
+From b5d60fce2ebcae576b55377f0f728ae64211e34c Mon Sep 17 00:00:00 2001
+From: nova <nova@localhost>
+Date: Tue, 1 Dec 2026 07:56:14 +0000
+Subject: [PATCH] radv/xclipse: conservative defaults (power hold off, hostsync
+ dsb only)
+
+Power hold (0008) kept the GPU powered through every idle gap. On s5e8855 the
+IFPO power-on is a PMU write and a short poll, and the wedge that motivated the
+hold was seen on the Xclipse 920. Held, the GPU leaks power the whole session,
+and the GVF idle injector can no longer power it off, so the thermal governor
+clamps the CPU sooner: an emulator is CPU-bound and loses more than it gains.
+It is now opt-in (debug.radv_xclipse_power_hold 1).
+
+Hostsync mode 2 added MEMBARRIER_CMD_PRIVATE_EXPEDITED before every submit:
+measured +19 us per submit with two busy threads (3.5 -> 22.9 us) and -38%
+throughput on those threads under back-to-back submits, paid under the
+emulator's queue lock. It never removed a flicker. Default is now 1 (dsb sy
+only, +0.1-0.3 us); 2 stays available.
+---
+ src/amd/vulkan/radv_device.c                  | 11 ++++++++---
+ src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c |  9 ++++++---
+ 2 files changed, 14 insertions(+), 6 deletions(-)
+
+diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+index 278019f..5a358c8 100644
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -1208,8 +1208,13 @@ radv_xclipse_set_wgp_aon(struct radv_device *device, uint32_t count)
+  * the schedulers (thermal control unchanged) and DVFS is untouched. The kernel drops the hold
+  * itself when the file is closed, so a crash cannot leave the GPU held.
+  * -ENODEV: this kernel has no IFPO; -EBUSY: this file already holds it.
+- * On for Xclipse shader cores; debug.radv_xclipse_power_hold 0 (RADV_XCLIPSE_POWER_HOLD=0) turns
+- * it off. One hold per process: VkDevices share the winsys file, so it is reference counted. */
++ * Off by default (opt-in: debug.radv_xclipse_power_hold 1, RADV_XCLIPSE_POWER_HOLD=1). On s5e8855
++ * the power-on is a direct PMU write followed by a GPUPWRACK/GPU_READY poll, and the wedge above was
++ * seen on the Xclipse 920 only. Held, the GPU stays powered through every idle gap: leakage the
++ * SoC pays in heat, and the GVF idle injector can stop the schedulers but no longer power the GPU
++ * off, so the thermal governor clamps the CPU clusters sooner. An emulator is CPU-bound, so that
++ * costs more frame time than the power-on round trips it saves.
++ * One hold per process: VkDevices share the winsys file, so it is reference counted. */
+ #define XCLIPSE_DRIV_CTL_OP_POWER_HOLD 0
+ struct xclipse_driver_control {
+    uint32_t op;
+@@ -1234,7 +1239,7 @@ radv_xclipse_power_hold_wanted(void)
+    if (__system_property_get("debug.radv_xclipse_power_hold", p) > 0 && p[0])
+       return atoi(p) != 0;
+ #endif
+-   return true;
++   return false;
+ }
+ 
+ static int
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+index 5260d37..046ee39 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+@@ -2045,7 +2045,10 @@ radv_xclipse_pace_end(struct radv_amdgpu_ctx *ctx, const struct radv_amdgpu_cs_r
+  * MEMBARRIER_CMD_PRIVATE_EXPEDITED makes every CPU running a thread of this process take a barrier
+  * before the submit (ART registers and uses it in every app process); dsb sy completes the
+  * submitting CPU's own writes.
+- * RADV_XCLIPSE_HOSTSYNC / debug.radv_xclipse_hostsync: 0 off, 1 dsb only, 2 (default) both. */
++ * RADV_XCLIPSE_HOSTSYNC / debug.radv_xclipse_hostsync: 0 off, 1 (default) dsb only, 2 adds the
++ * membarrier. The membarrier is opt-in: it costs 19-38 us per call on the submitting thread, which
++ * holds the emulator's queue lock while it waits, and an IPI on every other CPU running a thread of
++ * the process (the JIT threads), several times per frame. It never removed a flicker in testing. */
+ static int radv_xclipse_hostsync_mode;
+ 
+ static void
+@@ -2056,9 +2059,9 @@ radv_xclipse_hostsync_init(void)
+       e = NULL;
+ #ifdef __ANDROID__
+    char v[PROP_VALUE_MAX] = {0};
+-   int mode = e ? atoi(e) : (__system_property_get("debug.radv_xclipse_hostsync", v) > 0 ? atoi(v) : 2);
++   int mode = e ? atoi(e) : (__system_property_get("debug.radv_xclipse_hostsync", v) > 0 ? atoi(v) : 1);
+ #else
+-   int mode = e ? atoi(e) : 2;
++   int mode = e ? atoi(e) : 1;
+ #endif
+    const char *mb = "unused";
+ #if defined(__NR_membarrier)
+-- 
+2.43.0
+
