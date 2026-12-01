@@ -123,6 +123,17 @@ changent : textures de visage (converties), maillage de base (niveau 1 du PC), m
 Premier test : la tête 255001 du pack sur Saka, puis avec ses cheveux. Ensuite : les 31 têtes sur des donneurs
 inutilisés et la base d'effectifs (`headassetid`).
 
+`--pair SRC:VAR=DONNEUR` prend la variante VAR d'une tête du pack (`face_SRC_0_VAR_…`, `hair_SRC_0_VAR_…`) au lieu de la 0,
+par exemple une tête de rechange d'un joueur sur sa propre tête Switch : `--pair 239085:2=239085`.
+
+Copies Data / Patch : un bundle de tête peut être dans une toc Data et dans une toc Patch (celle que le jeu lit), et
+items.zip ne garde qu'une res par nom. Ses données sont celles d'une copie seulement si le sha1 du manifeste de cette copie
+(calculé sur les données **stockées**, pas décodées) est celui de l'item. Les copies complètes sont converties ; une copie
+Patch que le patch d'EA a refaite (autres cheveux, maillage « ultra » propre au joueur) reçoit les items de la copie
+convertie. Le jeu le permet : les blocs d'une toc Patch pointent dans des cas Data, et un chunk absent de la table d'une
+toc Patch est cherché dans celle de la toc Data (le patch d'EA fait les deux). La tête PC remplace alors la version patchée.
+Pour mémoire, chunkMeta : h64 = djb2-xor 64 bits du nom de l'asset propriétaire, entrées dans l'ordre des GUID triés.
+
 MeshSet (cheveux, haircap) PC → Switch (`convert_meshset`), vérifié sur les cheveux 192505 présents des deux côtés :
 - en-tête de taille round16(relocs), table de relocation à l'offset donné par les métadonnées ; entrées et pointeurs
   relatifs à 0x10. Le nom complet (chemin + nom) est pointé en 0x68/0x70, et « Mesh:… _lodN » par chaque niveau ;

@@ -12,10 +12,17 @@ The bundle's manifest gets the new sizes and res metas ({reloc table offset, its
 data, the manifest and the textures' chunks go at the end of facepack2nx.CAS, the .toc records (the bundle's items and the superbundles'
 chunk tables) point there. Built over a mod zip of these tools (--base), so one mod holds everything.
 
-  python headswap.py <analysis folder> <items.zip> <mod.fifamod> <out.zip> --pair SRC=DONOR [--pair ...] [--base <mod zip>] [--name ...]
+  python headswap.py <analysis folder> <items.zip> <mod.fifamod> <out.zip> --pair SRC[:VAR]=DONOR [--pair ...] [--base <mod zip>] [--name ...]
 
-  SRC: the PC player id in the .fifamod (its var_0 head); DONOR: the Switch player id whose head bundle receives it.
+  SRC: the PC player id in the .fifamod, VAR its head variation (0 by default); DONOR: the Switch player id whose head bundle (var_0)
+  receives it. DONOR can be SRC itself: 239085:2=239085 puts the PC var_2 head in the player's own var_0, nothing to change in the squads.
   items.zip: Peanuts Nova's "Extract items" output with the donor's head bundle (its res and items/manifest/<toc>~<bundle>.bin).
+
+Toc copies: a head bundle can be in a Data toc and in a Patch toc (the one the game reads). items.zip keeps one res per name, so its
+data is a copy's only where that manifest's sha1 (of the stored data) is the item's. The copies with all the data this tool reads are
+converted; a Patch copy that EA's patch made another head (other hair, a unique "ultra" head mesh...) gets the converted copy's items
+(Patch tocs point into Data cas files, and chunks missing from a Patch toc's table are looked up in the Data toc's, as the game's own
+patch does), so the PC head lands on the version it fits.
 """
 import argparse, hashlib, os, re, struct, sys, zipfile
 
@@ -208,7 +215,7 @@ def _fullname(h):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("analysis"); ap.add_argument("items"); ap.add_argument("mod"); ap.add_argument("out")
-    ap.add_argument("--pair", action="append", required=True, help="SRC=DONOR player ids")
+    ap.add_argument("--pair", action="append", required=True, help="SRC[:VAR]=DONOR player ids")
     ap.add_argument("--base"); ap.add_argument("--name", default="FC27 Visages PC")
     ap.add_argument("--tocs", default="Patch,Data")
     ap.add_argument("--no-hair", dest="hair", action="store_false", help="keep the donor's hair (mesh and textures)")
@@ -242,9 +249,11 @@ def main():
     chunk_new = {}   # GUID -> (cas offset, stored)
     for pair in a.pair:
         src, donor = pair.split("=")
-        # the PC head
-        pcres = {e["name"].lower(): e for e in mod.res if re.search(rf"/{src}/var_0/", e["name"])}
-        if not pcres: raise SystemExit(f"{src}: no var_0 head in {a.mod}")
+        src, svar = (src.split(":") + ["0"])[:2]
+        # the PC head (in <bucket>/<id>/ or <bucket>/<name>_<id>/)
+        pcres = {e["name"].lower(): e for e in mod.res if re.search(rf"[/_]{src}/var_{svar}/", e["name"])}
+        if not pcres: raise SystemExit(f"{src}: no var_{svar} head in {a.mod}")
+        def pcname(base_name): return base_name.replace(f"{donor}_0_0", f"{src}_0_{svar}", 1)
         def pc(suffix):
             hits = [e for n, e in pcres.items() if n.endswith(suffix)]
             if len(hits) != 1: raise SystemExit(f"{src}: {len(hits)} res end with {suffix}")
@@ -254,18 +263,29 @@ def main():
         bundles = sorted({(r[0], int(r[1])) for r in rows if r[2] == "res" and r[3].lower().endswith(key)})
         bundles = [b for b in bundles if b[0].split("/")[0] in tocsel]
         if not bundles: raise SystemExit(f"{donor}: its head bundle is not in items.zip")
+        def manifest(t, bi):
+            items = fbtoc.read_block(toc(t), bi)
+            if items[0][0] == CAS_ID:   # already rewritten by an earlier mod of these tools
+                return items, Manifest(bytes(cas[items[0][1]:items[0][1] + items[0][2]]))
+            mk = f"items/manifest/{t.replace('/', '~')}~{bi}.bin"
+            if mk not in names: raise SystemExit(f"items.zip has no manifest for {t} {bi}")
+            return items, Manifest(z.read(mk))
+        reads = re.compile(rf"face_{donor}_0_0_(color|normal|specmask)|(hair|haircap)_{donor}_0_0_mesh|hair_{donor}_0_0_(color|coeff)")
+        def complete(t, bi):
+            """items.zip has this copy's data for every res the conversion reads or checks"""
+            for r in manifest(t, bi)[1].res:
+                n = r["name"].lower()
+                if r["type"] in (MORPH, BASEMESH) or reads.fullmatch(n.rsplit("/", 1)[-1]):
+                    if n not in res_item or hashlib.sha1(z.read(res_item[n])).digest() != r["sha1"]: return False
+            return True
+        whole = [b for b in bundles if complete(*b)]
+        if not whole: raise SystemExit(f"{donor}: items.zip has no copy of its head bundle whole ({bundles})")
+        others = [b for b in bundles if b not in whole]
         new_res = {}    # donor res name -> (data, meta)
         new_chunk = {}  # donor chunk GUID -> data
         report = []; hair_ok, hair_tex, done_tex = set(), [], set()
-        for t, bi in bundles:
-            items = fbtoc.read_block(toc(t), bi)
-            if items[0][0] == CAS_ID:   # already rewritten by an earlier mod of these tools
-                raw = bytes(cas[items[0][1]:items[0][1] + items[0][2]])
-            else:
-                mk = f"items/manifest/{t.replace('/', '~')}~{bi}.bin"
-                if mk not in names: raise SystemExit(f"items.zip has no manifest for {t} {bi}")
-                raw = z.read(mk)
-            man = Manifest(raw); ne, nr = len(man.ebx), len(man.res)
+        for t, bi in whole:
+            items, man = manifest(t, bi); ne, nr = len(man.ebx), len(man.res)
             for i, r in enumerate(man.res):
                 n = r["name"].lower()
                 if n in new_res: continue
@@ -273,7 +293,7 @@ def main():
                 game = fbblocks.decode(z.read(res_item[n]))[0] if n in res_item else None
                 if r["type"] == MESHSET and re.fullmatch(rf"(hair|haircap)_{donor}_0_0_mesh", base_name) and a.hair:
                     if game is None: raise SystemExit(f"{n}: not in items.zip")
-                    try: e = pc(base_name.replace(donor, src, 1))
+                    try: e = pc(pcname(base_name))
                     except SystemExit: report.append(f"{base_name}: no PC mesh, the donor's stays"); continue
                     if mesh_shape(mod.data(e)) != mesh_shape(game):
                         report.append(f"{base_name}: LODs or materials differ from the donor's, the donor's stays"); continue
@@ -285,7 +305,7 @@ def main():
                     hair_tex.append((n, r, base_name, game)); continue
                 if r["type"] == TEXTURE and re.fullmatch(rf"face_{donor}_0_0_(color|normal|specmask)", base_name):
                     if game is None: raise SystemExit(f"{n}: not in items.zip")
-                    nx = tex_header(game); e = pc(base_name.replace(donor, src, 1)); ph = tex_header(mod.data(e))
+                    nx = tex_header(game); e = pc(pcname(base_name)); ph = tex_header(mod.data(e))
                     new_chunk[nx["chunk"]] = convert_texture(ph, mod.data(mod.chunk_by_id[ph["chunk"]]), nx)
                     report.append(f"{base_name}: texture {nx['w']}x{nx['h']}")
                 elif r["type"] == BASEMESH:
@@ -301,7 +321,7 @@ def main():
                     if game is None: raise SystemExit(f"{n}: not in items.zip")
                     if game[:4] != b"\2\0\0\0": raise SystemExit(f"{n}: morph version")
                     ident, = struct.unpack_from("<I", game, 0xE0)
-                    d, rel, rsz = convert_morph(mod.data(pc(base_name.replace(donor, src, 1))), ident)
+                    d, rel, rsz = convert_morph(mod.data(pc(pcname(base_name))), ident)
                     if d[8:12] != game[8:12]: raise SystemExit(f"{n}: morph kind differs")
                     new_res[n] = (d, struct.pack("<II", rel, rsz) + res_hash(d))
                     report.append(f"{base_name}: {r['size']} -> {len(d)} bytes")
@@ -311,7 +331,7 @@ def main():
                 done_tex.add(n)
                 if game is None: raise SystemExit(f"{n}: not in items.zip")
                 nx = tex_header(game)
-                try: e = pc(base_name.replace(donor, src, 1))
+                try: e = pc(pcname(base_name))
                 except SystemExit: report.append(f"{base_name}: no PC texture"); continue
                 ph = tex_header(mod.data(e))
                 new_chunk[nx["chunk"]] = convert_texture(ph, mod.data(mod.chunk_by_id[ph["chunk"]]), nx)
@@ -323,26 +343,28 @@ def main():
                 if r["type"] in (MORPH, BASEMESH) and n in res_item:
                     g = fbblocks.decode(z.read(res_item[n]))[0]
                     if res_hash(g) != r["meta"][8:]: raise SystemExit(f"{n}: the meta hash rule does not hold")
-        for t, bi in bundles:
-            items = fbtoc.read_block(toc(t), bi)
-            if items[0][0] == CAS_ID: raw = bytes(cas[items[0][1]:items[0][1] + items[0][2]])
-            else: raw = z.read(f"items/manifest/{t.replace('/', '~')}~{bi}.bin")
-            man = Manifest(raw); ne, nr = len(man.ebx), len(man.res)
+        written = {}
+        for t, bi in whole:
+            items, man = manifest(t, bi); ne, nr = len(man.ebx), len(man.res)
             for i, r in enumerate(man.res):
                 n = r["name"].lower()
                 if n not in new_res: continue
                 d, meta = new_res[n]
-                if n in res_item and hashlib.sha1(fbblocks.decode(z.read(res_item[n]))[0]).digest() == r["sha1"]:
-                    r["sha1"] = hashlib.sha1(d).digest()   # only where the game's sha1 is the data's
-                r["size"] = len(d); r["meta"] = meta
+                r["size"] = len(d); r["meta"] = meta   # the sha1 stays the game's, as for the textures' chunks
                 off, st = put(fbblocks.encode_stored(d)); items[1 + ne + i] = (CAS_ID, off, st, items[1 + ne + i][3])
             for j, c in enumerate(man.chunks):
                 if c["id"] in new_chunk:
                     if c["id"] not in chunk_new: chunk_new[c["id"]] = put(fbblocks.encode_stored(new_chunk[c["id"]]))
                     off, st = chunk_new[c["id"]]; k = 1 + ne + nr + j; items[k] = (CAS_ID, off, st, items[k][3])
             mo, ms = put(man.build()); items[0] = (CAS_ID, mo, ms, items[0][3])
-            tocs[t] = fbtoc.replace_block(toc(t), bi, items)
-        print(f"{src} -> {donor} ({', '.join(f'{t} {bi}' for t, bi in bundles)})")
+            tocs[t] = fbtoc.replace_block(toc(t), bi, items); written[(t, bi)] = items
+        for t, bi in others:
+            if t.startswith("Data/") and any(w[0].startswith("Patch/") for w in whole):
+                report.append(f"{t} {bi}: another version of the head, left as it is (the game reads the Patch copy)"); continue
+            st, sbi = whole[0]; nres = len(manifest(t, bi)[1].res)
+            tocs[t] = fbtoc.replace_block(toc(t), bi, written[(st, sbi)])
+            report.append(f"{t} {bi}: EA's patch made another head ({nres} res); it now gets the items of {st} {sbi}, with the PC head")
+        print(f"{src} var_{svar} -> {donor} ({', '.join(f'{t} {bi}' for t, bi in bundles)})")
         for l in report: print("  " + l)
     # the superbundles' own chunk tables
     for dp, _, fs in os.walk(rd):
