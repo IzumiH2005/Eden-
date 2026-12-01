@@ -20,6 +20,10 @@ dans tous les pipelines (section 0 quinquies, active par défaut) et **Vigie**, 
 clignotement sur l'image affichée et cherche lui-même le remède (section 0 sexies, désactivée par
 défaut). Les deux ont été compilées, mais **aucune n'a encore été testée sur un vrai Xclipse**.
 
+**v11** réduit de moitié le coût de Vigie : 0,1 ms par image en régime normal au lieu de 0,23 ms, en simulation.
+Il ne garde plus aucun remède trop cher et trouve le bon remède aussi vite qu'avant. Si le temps par image a monté
+depuis une mise à jour, la section 1 donne la marche à suivre pour trouver la cause.
+
 ## 0. Corrections de rendu (actives par défaut)
 
 | Défaut | Ce qu'on voit | Réglage |
@@ -230,7 +234,7 @@ correctif 0009 de Peanuts Nova, valable pour tous les jeux et tous les émulateu
 premier lancement après un changement recompile les shaders. Dans le journal : `[ARM] invpos=1` (avec
 `debug.radv_xclipse_log 1`). **Compilé, pas encore testé sur un vrai Xclipse.**
 
-## 0 sexies. Vigie, la mesure du clignotement (désactivée par défaut, v9)
+## 0 sexies. Vigie, la mesure du clignotement (désactivée par défaut, v9, coût revu en v11)
 
 Un clignotement, une texture qui saute ou un objet qui disparaît une image ont tous la même signature : pendant une ou
 deux images, une zone sort de ce que montrent l'image d'avant et l'image d'après, alors que ces deux-là sont d'accord
@@ -243,13 +247,27 @@ petits shaders de calcul font ce travail sur le GPU. Le processeur relit le rés
 jamais attendre le GPU, et en tire une « énergie de clignotement » par image. L'algorithme et ses réglages viennent de
 [`tools/gpu-algos`](../gpu-algos/VIGIE_A_FAIRE.md) : sur le banc d'essai, il repère 59 pannes injectées sur 60.
 
-**Le contrôleur** (mode `auto`). Quand l'énergie moyenne des 2 dernières secondes dépasse 0,10, Nova essaie des
-remèdes qui ne changent rien à un rendu correct, en alternant des périodes avec et sans remède. Un test statistique
-(rangs signés de Wilcoxon) décide si le remède fait baisser le clignotement. Nova essaie d'abord tous les remèdes
-ensemble, puis chacun seul du moins cher au plus cher, et ne garde un remède qu'après un second test qui le confirme.
-En simulation, il trouve la bonne réponse dans 90 à 100 % des cas en 3 à 4 minutes, pour un clignotement au moins
-toutes les 30 images. S'il n'en trouve aucun, il l'écrit : la cause est alors hors du pilote (jeu, émulateur,
-traduction des shaders).
+**Le contrôleur** (mode `auto`, v11). Il se déclenche quand l'énergie moyenne dépasse 0,10 par image, sur les
+120 dernières images mesurées **ou** sur les 60 dernières (la plus haute des deux) : un clignotement qui commence est
+vu deux fois plus vite, sans fausse alerte de plus. Nova essaie alors chaque remède seul, du moins cher au plus cher. Il
+alterne des blocs de 8 images avec et sans remède, dans l'ordre A B B A (un « quad »), et écarte les 2 premières images
+de chaque bloc, le temps que le changement prenne effet. Deux tests décident :
+
+- **Le remède baisse-t-il le clignotement ?** C'est un test des rangs signés de Wilcoxon, unilatéral, sur l'écart
+  par quad, avec des **bornes séquentielles de Pocock**. Nova regarde tous les 5 quads, jusqu'à 120 quads (24 regards).
+  La borne vaut 2,098 au premier test, soit 10 % d'erreur sur l'ensemble des 24 regards, et 2,699 à la confirmation
+  (2,5 %). Un remède sans effet n'est donc gardé qu'avec une probabilité inférieure à 0,25 %. Ces constantes se
+  vérifient avec `tests/pocock.c`. Le test s'arrête plus tôt pour **futilité** quand, même si la tendance actuelle
+  continuait, il n'aurait presque aucune chance d'atteindre la borne (puissance conditionnelle < 10 %, après 20 quads).
+- **Combien coûte-t-il ?** Le coût est l'intervalle entre deux images avec et sans le remède, en médiane par quad. Le
+  budget vaut 3 % du temps d'image, au moins 0,5 ms (`debug.radv_xclipse_vigie_budget`, en millièmes). Les 2 premiers
+  quads ne mesurent que le coût. Un quad à plus de 6 budgets, ou deux quads à plus de 3, arrêtent l'essai
+  immédiatement. Au premier test, le coût doit être nettement sous le budget (rangs signés, z < −2). À la
+  confirmation, une médiane sous le budget suffit.
+
+Si aucun remède ne suffit seul, Nova essaie une fois ensemble les remèdes bon marché qui ont chacun un peu aidé. Après
+3 recherches sans résultat, la suivante attend une heure, sauf si le clignotement double : un jeu dont le clignotement
+vient d'ailleurs ne paie pas des essais sans fin.
 
 | Remède | Ce qu'il fait |
 |---|---|
@@ -264,33 +282,71 @@ traduction des shaders).
 | `adb shell setprop debug.radv_xclipse_vigie log` | mesure seulement, une ligne toutes les 10 s dans le journal |
 | `adb shell setprop debug.radv_xclipse_vigie auto` | mesure et cherche le remède |
 | `adb shell setprop debug.radv_xclipse_vigie_fix r4,r5` | applique ces remèdes dès le lancement |
+| `adb shell setprop debug.radv_xclipse_vigie_budget 30` | coût permis à un remède, en millièmes du temps d'image (défaut 30, soit 3 %) |
 | `adb shell setprop debug.radv_xclipse_vigie off` | coupé (défaut) |
 
-À relancer le jeu après le réglage. Le journal se lit avec `adb logcat -s radv-xclipse-vigie`. On y trouve par
+Il faut relancer le jeu après un réglage. Le journal se lit avec `adb logcat -s radv-xclipse-vigie`. On y trouve par
 exemple :
 
 ```
-flicker energy 0.184 a frame over 598 frames, 41 events; remedies kept: none
-flicker measured: 0.212 a frame over the last 2 s; testing the remedies together
-the remedies together lower the flicker (40 quads); trying each alone
-r4 alone lowers the flicker (30 quads); confirming
-remedy found, kept until the game closes: r4. To apply it from launch: adb shell setprop debug.radv_xclipse_vigie_fix r4
+flicker energy 0.184 a frame, 41 events, over 598 measured frames of 2390 presents; detector 0.95 ms a run, 0.12 ms a frame on average; frame 25.3 ms; remedies kept: none, too costly: none
+flicker measured: 0.212 a frame over the last 120 measured frames; testing the remedies one by one
+r4 lowers the flicker (z 2.4 over 30 quads) for 0.18 ms a frame (budget 0.76 ms); confirming
+remedy found, kept until the game closes: r4 (0.18 ms a frame). To apply it from launch: adb shell setprop debug.radv_xclipse_vigie_fix r4
 ```
 
 ou :
 
 ```
-no remedy changes the flicker measured (120 quads): the cause is outside the driver (game, emulator, shader translation); next try in 60 s
+r5 costs 1.62 ms a frame, above the budget of 0.76 ms: stopped, not tried again
+no remedy lowers the flicker within the budget: the cause is outside the driver (game, emulator, shader translation); next try in 60 s
 ```
 
-Coût : l'analyse tourne à chaque image affichée, sur une image réduite au huitième (environ 40 000 pixels pour un
-écran de 2340×1080). Il n'a pas encore été mesuré ; l'estimation est inférieure à 0,3 ms par image. Pendant un essai,
-les périodes « avec remède » peuvent être un peu plus lentes. Seules les images passées au système par une barrière
-`PRESENT_SRC` sont analysées : c'est le cas d'Eden ; une application qui présente autrement n'est pas mesurée.
+**Le coût du détecteur.** Jusqu'à la v9, l'analyse tournait à chaque image et, en mode `auto`, tous les remèdes étaient
+essayés ensemble avant d'être testés un par un : c'est la piste la plus probable pour les 40 ms observées avec Vigie
+actif. Depuis la v11, le détecteur tourne par **rafales** : il faut 3 images pour une mesure, et une rafale en compte
+`b = clamp(⌈4/ρ⌉, 4, 12)`, où ρ est la part des passages qui donnent une mesure (les images répétées n'en donnent pas).
+Deux horodatages GPU mesurent son temps `t` à chaque passage. La période entre deux rafales vaut alors
 
-**Pas encore testé sur un vrai Xclipse.** Les shaders passent la validation de Mesa (`tests/test_vigie.c`), mais leur
-compilation pour le GPU et leur comportement n'ont pas été vérifiés sur le téléphone. Si un jeu plante ou s'affiche mal
-avec Vigie actif, revenir à `off` : désactivé, Vigie n'enregistre rien et ne change rien.
+`P = clamp(⌈b · t / (d · T)⌉, 2b, 64)`, T étant le temps d'image,
+
+avec `d` = 1 % du temps d'image en temps normal. Quand rien n'est à chercher, `d` passe à 0,5 % (P jusqu'à 128). C'est
+le cas si la fenêtre et ses 30 dernières mesures sont toutes deux loin sous le seuil, ou si les recherches ont abandonné.
+Pendant un essai, le détecteur ne tourne que sur une partie des quads, de quoi rester près de 4 % (au moins un quad sur
+quatre). Les shaders eux-mêmes ont été allégés :
+
+- S2 n'efface plus sa zone (un mot d'en-tête dit combien d'entrées sont valides) ;
+- S3 essaie ses 9 vecteurs candidats en une passe, avec une réduction en arbre ;
+- S6 accumule ses tuiles en mémoire partagée.
+
+**Simulation** (`tests/sim_vigie.c`, le contrôleur du pilote compilé tel quel sur un modèle de GPU et de jeu : 25 ms par
+image, bruit, pics, latence d'une image ; 20 graines × 30 min, détecteur à 2 ms par passage, soit environ 4 fois
+l'estimation). « Ajouté » est le temps moyen que Vigie et les remèdes ajoutent à chaque image.
+
+| Cas | v9/v10 (réf.) | v11 |
+|---|---|---|
+| A : pas de clignotement | 0,23 ms | **0,11 ms** (0,4 % du temps d'image) |
+| B : clignotement, aucun remède n'aide | 0,37 ms, 15,6 % du temps en essai | **0,21 ms**, 9,1 % |
+| D / E : le bon remède coûte trop cher | 0,37–0,39 ms, 1 remède gardé à tort | **0,22 ms**, aucun |
+| C : r4 enlève 80 %, 0,2 ms | trouvé en 86 s | trouvé en 85 s (0,38 ms au total, remède compris) |
+| F / G : autres remèdes | 168 s / 145 s | 161 s / 131 s |
+| L : clignotement qui commence à 5 min | recherche 30 s après | 33 s après |
+| M : clignotement faible qui commence à 5 min | recherche 93 s après | **53 s** après |
+| Session de 2 h, cas A / B | 0,23 / 0,31 ms | **0,10 / 0,14 ms** |
+
+Avec un détecteur à 4 ms par passage (cas pessimiste), les remèdes gardés à tort tombent de 3 à 0 (cas D) et de 2 à 0
+(cas O, remède à 1,6 budget). Les pires 10 secondes restent autour de 2 ms ajoutées par image dans les deux versions :
+c'est la part d'essai à 4 %, qui ne dure que le temps d'une recherche. En régime normal, Vigie coûte donc environ
+0,1 ms sur 25 ms. Il ne peut pas, à lui seul, faire passer une image de 25 à 40 ms.
+
+**Pas encore testé sur un vrai Xclipse.** Ce qui a été vérifié sur l'ordinateur :
+
+- les 7 shaders passent la validation de Mesa (`tests/test_vigie.c`) ;
+- ACO les compile pour un GPU Xclipse 920, Navi21 et Navi31 (`tests/aco_harness.c`) ;
+- la série de correctifs se compile pour Android.
+
+Leur temps réel sur le 540 n'a pas été mesuré : le journal l'affiche (`detector … ms a run`). Si un jeu plante ou
+s'affiche mal avec Vigie actif, revenir à `off` : désactivé, Vigie n'enregistre rien et ne change rien.
 
 ## 1. Mesurer d'abord : qui limite les FPS ?
 
@@ -315,6 +371,29 @@ Toutes les 2 secondes, une ligne `[PERF] … fps=… | LIMITER=…` :
 
 Pour couper la mesure : `adb shell setprop debug.radv_xclipse_perf ""`. Elle ne modifie pas
 le cache de shaders.
+
+### Le temps par image a monté après une mise à jour du pilote ?
+
+Exemple : 40 ms au lieu de 20 à 30. Avant de conclure, deux pièges sont à écarter :
+
+- **Le cache de shaders est froid.** Le premier lancement après un changement de pilote, ou de
+  `debug.radv_xclipse_invpos`, recompile tous les shaders : saccades et temps par image plus haut,
+  `LIMITER=SHADER COMPILE` dans le journal. Il faut mesurer au **deuxième** lancement, après une minute de jeu.
+- **Le téléphone est chaud.** Il faut toujours comparer à la même température : après 10 à 15 minutes de jeu,
+  l'Exynos 1580 baisse ses fréquences.
+
+Si le temps reste haut, on coupe les nouveautés **une par une**. On relance le jeu à chaque fois, dans la même scène,
+en lisant `fps=` dans `adb logcat -s RADV_PERF` (temps par image = 1000 / fps) :
+
+| Étape | Commande | Si le temps redescend |
+|---|---|---|
+| 1 | `adb shell setprop debug.radv_xclipse_vigie off` et `adb shell setprop debug.radv_xclipse_vigie_fix ""` | c'était Vigie : envoyer `adb logcat -s radv-xclipse-vigie` |
+| 2 | `adb shell setprop debug.radv_xclipse_invpos 0` (mesurer au 2ᵉ lancement) | c'étaient les positions invariantes (section 0 quinquies) |
+| 3 | `adb shell setprop debug.radv_xclipse_power_hold 0` (mesurer après 10 min de jeu) | c'était la chaleur : le GPU maintenu alimenté chauffe plus |
+| 4 | `adb shell setprop debug.radv_xclipse_hostsync 1`, puis `0` | c'était la synchronisation des écritures (section 0) |
+| 5 | `adb shell setprop debug.radv_xclipse_vrs off` et `adb shell setprop debug.radv_xclipse_nova ""` | c'était le shading adaptatif ou le profil Nova |
+
+Une fois le coupable trouvé, on remet les autres réglages à leur valeur par défaut avec `adb shell setprop <nom> ""`.
 
 ## 2. Le profil Nova
 
@@ -410,7 +489,7 @@ que les autres leviers sont déjà utilisés, ou hors de portée d'un pilote Vul
 | Shading adaptatif | — | `debug.radv_xclipse_vrs` auto / 2x1 / 2x2, désactivé par défaut (section 0 ter) |
 | VRS contenu | — | `debug.radv_xclipse_vrs` content / content-auto, désactivé par défaut (section 0 quater) |
 | Positions invariantes | — | `debug.radv_xclipse_invpos`, actif (section 0 quinquies, v9) |
-| Mesure du clignotement | — | `debug.radv_xclipse_vigie` log / auto, désactivé par défaut (section 0 sexies, v9) |
+| Mesure du clignotement | — | `debug.radv_xclipse_vigie` log / auto, désactivé par défaut (section 0 sexies, v9, coût revu en v11) |
 
 La compilation seule réduit le coût CPU du pilote (enregistrement des commandes, compilation
 des shaders par ACO, donc un peu moins de saccades) : quelques pourcents du temps passé dans le
@@ -458,8 +537,21 @@ Settings › GPU driver › Install, fichier zip). En cas de problème, effacer 
 
 `./build-nova.sh <android-ndk> [checkout radv-xclipse]` (NDK r28+, meson ≥ 1.4, ninja, mako,
 glslangValidator). Le script récupère radv-xclipse v1.9.0, applique `patches/` et écrit le zip
-dans `dist/`. La v9 a été compilée ainsi avec le NDK r28c et glslang 16.6.
+dans `dist/`. La v9 et la v11 ont été compilées ainsi avec le NDK r28c et glslang 16.6.
 
 `tests/test_vigie.c` construit les sept shaders de Vigie et les fait passer par le validateur de Mesa. Il se compile
 contre une construction de Mesa pour le PC (debug), en incluant `meta/radv_meta_xclipse_vigie.c` ; la marche à suivre
 est en tête du fichier.
+
+Les autres outils de `tests/` :
+
+- `sim_vigie.c` simule le contrôleur de Vigie. Il inclut `radv_xclipse_vigie.c` sans modification et le fait tourner
+  sur un modèle de GPU et de jeu, avec 15 scénarios. Commande : `./sim_vigie <graines> <minutes> <ms par passage du
+  détecteur> [lettres des scénarios]`. Il se compile avec les options de ce fichier dans la construction PC, en le
+  liant à `libmesa_util.a` et `libmesa_util_c11.a`.
+- `pocock.c` recalcule les bornes de Pocock par Monte-Carlo : `./pocock 24 0.10` donne 2,098 et `./pocock 24 0.025`
+  donne 2,699.
+- `aco_harness.c` charge le pilote construit pour le PC avec le faux noyau de Mesa (drm-shim) et enregistre des
+  barrières de présentation, ce qui force la compilation des shaders de Vigie par ACO. Commande :
+  `LD_PRELOAD=libamdgpu_noop_drm_shim.so AMDGPU_GPU_ID=navi21 RADV_XCLIPSE_VIGIE=auto RADV_DEBUG=metashaders,asm ./aco_harness libvulkan_radeon.so 6`.
+- `test_vigie_stubs.c` contient les fonctions vides que `test_vigie.c` doit lier.

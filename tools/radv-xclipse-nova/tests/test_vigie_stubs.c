@@ -1,0 +1,15 @@
+void radv_CmdBindPipeline(void){__builtin_abort();}
+void radv_CmdPushConstants2(void){__builtin_abort();}
+void radv_emit_cache_flush(void){__builtin_abort();}
+void radv_image_view_finish(void){__builtin_abort();}
+void radv_image_view_init(void){__builtin_abort();}
+void radv_meta_begin(void){__builtin_abort();}
+void radv_meta_bind_descriptors(void){__builtin_abort();}
+void radv_meta_end(void){__builtin_abort();}
+void radv_meta_save(void){__builtin_abort();}
+void radv_unaligned_dispatch(void){__builtin_abort();}
+void radv_write_timestamp(void){__builtin_abort();}
+void radv_xclipse_vigie_resources(void){__builtin_abort();}
+void vk_meta_create_compute_pipeline(void){__builtin_abort();}
+void vk_meta_get_pipeline_layout(void){__builtin_abort();}
+void vk_meta_lookup_object(void){__builtin_abort();}

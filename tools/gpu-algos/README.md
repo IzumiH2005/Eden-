@@ -129,7 +129,7 @@ les compare à `vrslab.estimate` + `pick_thresh` sur 4 images, 3 valeurs de τ e
 
 Réglages et limites : [README du pilote, section 0 quater](../radv-xclipse-nova/README.md#0-quater-vrs-contenu-désactivé-par-défaut).
 
-## 2. Vigie, anti-clignotement (patch 0012 du pilote, v9)
+## 2. Vigie, anti-clignotement (patch 0012 du pilote, v9, coût revu en v11)
 
 Un détecteur mesure le clignotement sur l'image présentée : une zone qui sort, sur une ou deux images, de ce que
 montrent l'image d'avant et l'image d'après, alors que ces deux images sont d'accord entre elles. Un contrôleur
@@ -140,6 +140,18 @@ Le détecteur est réglé sur le banc : 60 pannes visibles sur 60 détectées, 9
 propres, qui ne gênent pas le contrôleur puisqu'il compare des périodes entières. La version GPU du détecteur
 (`vigieport.py`) en détecte 59 sur 60. Le contrôleur a été simulé (`vigiesim.py`, `vigiesim2.py`) puis écrit dans le
 pilote avec le détecteur : c'est le patch 0012 de la v9, compilé mais pas encore testé sur l'appareil.
+
+La **v11** reprend le coût de Vigie et la formule de ses tests :
+
+- le détecteur tourne par rafales, à une cadence calculée sur son propre temps GPU (environ 1 % du temps d'image,
+  0,5 % au calme) ;
+- le test séquentiel utilise des bornes de Pocock, avec un arrêt pour futilité ;
+- le coût de chaque remède est mesuré, et le remède n'est gardé que s'il reste dans le budget ;
+- les recherches abandonnent quand le clignotement vient d'ailleurs.
+
+En simulation, le coût en régime normal passe de 0,23 à 0,11 ms par image (0,4 % du temps d'image). Plus aucun remède
+trop cher n'est gardé, et le bon remède est trouvé aussi vite qu'avant. Le détail est au §4.5 de
+[VIGIE_A_FAIRE.md](VIGIE_A_FAIRE.md).
 
 État détaillé, chiffres et suite : [VIGIE_A_FAIRE.md](VIGIE_A_FAIRE.md).
 

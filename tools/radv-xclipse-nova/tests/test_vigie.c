@@ -1,7 +1,7 @@
 /* Builds the seven Vigie compute shaders and validates them with nir_validate_shader, then runs the
  * generic NIR clean-up passes and validates again.
  *
- * How it was run (EdEn.claude, v9):
+ * How it was run (EdEn.claude, v9, again for v11):
  *  1. A host debug build of the patched tree:
  *       meson setup build-host --buildtype=debug -Db_ndebug=false -Dvulkan-drivers=amd -Dgallium-drivers= \
  *         -Dplatforms= -Dllvm=disabled -Dvideo-codecs= -Dglx=disabled -Degl=disabled -Dgbm=disabled \
@@ -12,7 +12,7 @@
  *  2. This file compiled with the flags of meta/radv_meta_xclipse_vigie.c from build-host/compile_commands.json,
  *     linked with build-host/.../nir_radv_meta_nir.c.o, libamd_common.a, libnir.a, libcompiler.a and the
  *     libraries of src/util (in a --start-group), plus stubs (abort()) for the radv / vk_meta functions that only
- *     the recording path uses.
+ *     the recording path uses (test_vigie_stubs.c).
  *  3. NIR_DEBUG=validate ./test_vigie : every stage must print "valid". */
 #include "meta/radv_meta_xclipse_vigie.c"
 #include "compiler/glsl_types.h"

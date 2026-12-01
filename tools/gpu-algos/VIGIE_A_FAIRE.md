@@ -344,7 +344,8 @@ aucun remède n'agit : cause hors du pilote
 contre `vigieport.py` l'ont remplacé. Reste à tester sur l'appareil :
 
 1. `setprop debug.radv_xclipse_vigie log`, un jeu sans clignotement : l'énergie doit rester proche de 0, et le jeu
-   aussi rapide qu'avant (mesurer avec `RADV_PERF`).
+   aussi rapide qu'avant (mesurer avec `RADV_PERF`). Relever `detector … ms a run` dans le journal : c'est le temps
+   réel du détecteur, que la simulation suppose entre 1 et 4 ms.
 2. Le même avec un jeu qui clignote : l'énergie doit monter.
 3. `auto` sur ce jeu : lire la conclusion dans `adb logcat -s radv-xclipse-vigie`.
 
@@ -359,6 +360,134 @@ contre `vigieport.py` l'ont remplacé. Reste à tester sur l'appareil :
    ```
 3. Documenter : section Vigie de ce README, section du README du pilote.
 4. Commiter et pousser sur la branche de travail de la session.
+
+### 4.5 Fait : v10 et v11, le coût maîtrisé (1er décembre 2026)
+
+**Le problème.** Avec la v9, l'utilisateur a mesuré jusqu'à 40 ms par image au lieu de 20 à 30, pour un rendu un peu
+plus stable. Trois causes sont possibles, sans qu'on puisse encore trancher :
+
+- le cache de shaders froid après le changement de pilote (`invpos` change la clé du compilateur) ;
+- la chaleur ;
+- Vigie lui-même, s'il était actif.
+
+Vigie est coupé par défaut. En v9, le détecteur tournait à chaque image, et en `auto` le premier essai mettait **tous**
+les remèdes ensemble : r1 + r2 + r3 peuvent coûter plusieurs ms par image pendant les périodes « avec ». La v10 puis
+la v11 reprennent le coût sans rien enlever à la détection.
+
+**Les shaders (v10).**
+
+- S2 n'efface plus sa zone de l'anneau : un mot d'en-tête donne le nombre d'entrées valides.
+- S3 évalue ses 9 vecteurs candidats en une passe (réduction en arbre en mémoire partagée, 9 232 octets), au lieu
+  d'une passe par candidat.
+- S6 accumule ses tuiles en mémoire partagée avant une seule écriture globale.
+- Un bit de l'entête de présentation (bit 31) dit à S1 que l'historique repart de zéro.
+
+**La cadence du détecteur (v11).** Une mesure demande 3 présentations consécutives (l'image du milieu, comparée à
+celle d'avant et à celle d'après). On note ρ la part des passages qui donnent une mesure, les images répétées n'en
+donnant pas. Le détecteur tourne par rafales de
+
+  b = clamp(⌈4/ρ⌉, 4, 12) présentations,
+
+une rafale toutes les P présentations. Deux horodatages GPU donnent son temps t par passage, et T est le temps
+d'image. Le coût moyen par image vaut b·t/P. Pour qu'il ne dépasse pas une part d de T :
+
+  P = clamp(⌈b·t / (d·T)⌉, 2b, P_max).
+
+En temps normal, d = 1 % et P_max = 64. **Au calme**, d = 0,5 % et P_max = 128. Le calme, c'est soit les recherches
+abandonnées, soit les deux conditions suivantes à la fois :
+
+- la fenêtre de 120 mesures est pleine, avec une moyenne inférieure à la moitié du seuil ;
+- ses 30 dernières mesures sont elles aussi sous la moitié du seuil.
+
+Pendant un essai, le détecteur ne tourne que sur une partie des quads : de quoi rester près de 4 % de T, et au moins
+un quad sur quatre.
+
+**Le déclenchement.** La moyenne retenue est m = max(m₁₂₀, m₆₀), avec le seuil 0,10. La somme glissante est
+recalculée à chaque tour d'anneau, pour qu'aucune erreur d'arrondi ne s'accumule. Sans clignotement, m₆₀ a deux fois
+la variance de m₁₂₀. Mais le fond (environ 0,02) reste à de nombreux écarts-types du seuil : il n'y a pas plus de
+fausses alertes. Quand un clignotement commence, m₆₀ passe le seuil après deux fois moins de mesures (cas M :
+recherche 53 s après le début au lieu de 93 s).
+
+**Le test de l'effet.** Pour chaque quad k (A B B A, blocs de 8 présentations, 2 écartées après chaque changement),
+on calcule l'écart δ_k = 12·(moyenne sans remède − moyenne avec). Sur n quads, on forme la statistique des rangs
+signés de Wilcoxon W et
+
+  Z_n = (W − n(n+1)/4) / √(n(n+1)(2n+1)/24).
+
+On regarde aux n = 5, 10, …, 120 (24 regards). Sous l'hypothèse « aucun effet », Z_n suit à peu près B(t)/√t, où B
+est un mouvement brownien et t = n/120. La borne de **Pocock** c est la même à chaque regard, choisie pour que
+P(max Z_n > c) = α. `tests/pocock.c` la calcule par Monte-Carlo (400 000 tirages) et bissection :
+
+- c = 2,098 pour α = 10 % (premier test) ;
+- c = 2,699 pour α = 2,5 % (confirmation).
+
+Un remède sans effet doit passer les deux tests pour être gardé : la probabilité est au plus 0,10 × 0,025 = 0,25 %. La
+v9 regardait tous les 10 quads avec 2,638 (Bonferroni 0,05/12), ce qui était trop prudent : elle était plus lente,
+sans être plus sûre.
+
+**La futilité.** Avec t = n/120 et la tendance actuelle θ̂ = Z_n/√t, la valeur finale attendue suit
+B(1) ~ N(Z_n/√t, 1 − t). La puissance conditionnelle vaut donc
+
+  PC = 1 − Φ((c − Z_n/√t) / √(1 − t)).
+
+On arrête quand PC < 10 %, soit Z_n < √t · (c − 1,2816·√(1 − t)), à partir de 20 quads. Les essais sans effet
+s'arrêtent tôt, ce qui fait passer la part du temps en essai de 15,6 % à 9,1 % (cas B).
+
+**Le coût d'un remède.** Pour chaque quad, c_k = médiane(intervalle avec) − médiane(intervalle sans). Le budget vaut
+B = max(budget × T, 0,5 ms), avec budget = 3 % par défaut. Le test s'arrête **immédiatement** si un quad dépasse 6B
+ou si deux quads dépassent 3B. Il s'arrête aussi si le test des rangs signés sur c_k − B donne z > 2 (remède
+clairement trop cher). Les 2 premiers quads mesurent le coût seul, détecteur éteint. Pour garder un remède, il faut :
+
+- au premier test, z < −2 (clairement sous le budget) ;
+- à la confirmation, une médiane des c_k ≤ B.
+
+**L'abandon.** Après 3 recherches sans résultat, la suivante attend 3 600 s. Elle repart plus tôt seulement si la
+moyenne dépasse 2 fois celle de la dernière recherche ratée. Une recherche réussie remet le compteur à zéro.
+
+**Simulation** (`tools/radv-xclipse-nova/tests/sim_vigie.c`). Le contrôleur du pilote y est compilé sans
+modification, sur un modèle de GPU (historique des couches, images répétées, latence d'une image, horodatages) et de
+jeu (25 ms par image, composante lente, bruit, pics de 1 %, événements de clignotement de poids 0,3 à 1). Chaque
+remède enlève une part des événements et coûte un temps par image. Le tableau donne la moyenne sur 20 graines de
+30 min ; « réf. » est la v10 (regard tous les 10 quads, 1,978 / 2,300, sans abandon ni calme).
+
+| t détecteur | Cas | réf. : ajouté, essai, trouvé | v11 : ajouté, essai, trouvé |
+|---|---|---|---|
+| 1 ms | A pas de clignotement | 0,26 ms | **0,12 ms** |
+| 1 ms | B aucun remède n'aide | 0,33 ms | **0,20 ms** |
+| 1 ms | C r4 80 %, 0,2 ms | trouvé en 42 s | 42 s |
+| 2 ms | A | 0,23 ms | **0,11 ms** |
+| 2 ms | B | 0,37 ms, 15,6 % en essai | **0,21 ms, 9,1 %** |
+| 2 ms | D r5 80 %, 1,5 ms (> budget) | 0,37 ms, 1 gardé à tort | **0,22 ms, 0** |
+| 2 ms | E r1 80 %, 3 ms (> budget) | 0,39 ms, 1 gardé à tort | **0,22 ms, 0** |
+| 2 ms | C | 0,45 ms, 86 s | 0,38 ms, 85 s |
+| 2 ms | F r2 80 %, 0,4 ms | 168 s | 161 s |
+| 2 ms | G r4 40 % + r5 40 % | 145 s | 131 s |
+| 2 ms | H r4 30 % (faible) | 20/20 en 401 s | 19/20 en 305 s |
+| 2 ms | L début à 5 min | recherche 30 s après | 33 s après |
+| 2 ms | M faible, début à 5 min | 93 s après | **53 s après** |
+| 4 ms | A | 0,31 ms | **0,17 ms** |
+| 4 ms | B | 0,53 ms, 24 %, 1 gardé à tort | **0,34 ms, 17 %, 0** |
+| 4 ms | D | 0,57 ms, 3 gardés à tort | **0,35 ms, 0** |
+| 4 ms | O r2 80 %, 1,2 ms (1,6 budget) | 2 gardés à tort | **0** |
+| 4 ms | G | 265 s | 316 s (un peu plus lent) |
+| 4 ms | M | 125 s après | **59 s après** |
+
+Sur des sessions de 2 h (détecteur à 2 ms), les cas A et B ajoutent 0,10 et 0,14 ms au lieu de 0,23 et 0,31 (essai
+3,2 % au lieu de 8,1 %), et le cas C 0,36 ms au lieu de 0,44. Les pires 10 secondes restent autour de 1,7 à 2,2 ms
+ajoutées dans les deux versions : c'est la part d'essai à 4 %, qui ne dure que le temps d'une recherche. Le cas N, où
+le remède coûte lui-même 0,6 ms, atteint 2,4 à 2,7 ms. Abaisser la règle « deux quads » à 2,5B ou 2B n'a pas réduit
+ce pic, et 2B a fait garder des remèdes à tort : elle reste à 3B.
+
+**Vérifié :**
+
+- les 7 shaders passent `nir_validate_shader` (`tests/test_vigie.c`) ;
+- ACO les compile pour Xclipse 920, Navi21 et Navi31 (`tests/aco_harness.c` avec le drm-shim de Mesa, 7 programmes,
+  aucune erreur) ;
+- le pilote Android compile (NDK r28c, zip `radv-xclipse-nova-a56-27.0.0-devel-c5024cd`) ;
+- la série 0001–0012 s'applique sur radv-xclipse v1.9.0 et redonne exactement l'arbre testé.
+
+**Pas vérifié :** le temps réel du détecteur sur le 540 (le journal l'écrit : `detector … ms a run`) et le comportement
+sur le téléphone.
 
 ## 5. Limites
 
@@ -384,3 +513,16 @@ contre `vigieport.py` l'ont remplacé. Reste à tester sur l'appareil :
 5. **Envoyer :** jeu, scène, vidéo, et `adb logcat -d` après l'apparition du problème.
 
 Le résultat de cette bissection dit quel remède du §4.3 viser en priorité.
+
+## 7. Pistes suivantes
+
+- **S1 moins gourmand en bande passante** : 64 lectures `txf` par pixel bas. On pourrait faire 16 lectures bilinéaires,
+  ou une passe de réduction en deux étapes. C'est le plus gros poste du détecteur.
+- **Un e-processus entre recherches** : garder la preuve accumulée d'une recherche à l'autre (martingale de test) au
+  lieu de repartir de zéro. Un remède faible (cas H) serait trouvé plus vite.
+- **Plan factoriel** : tester plusieurs remèdes à la fois dans un plan 2^k fractionnaire. Les effets séparés se lisent
+  avec moins de quads qu'un par un.
+- **Déclencheur CUSUM** à la place de la double fenêtre : c'est optimal pour détecter un changement de moyenne au
+  plus tôt.
+- Autres algorithmes du pilote : décalage global pour le VRS, repli des NaN sur la conversion F2I, réglage
+  automatique du binning (PBB), algorithmes côté processeur.

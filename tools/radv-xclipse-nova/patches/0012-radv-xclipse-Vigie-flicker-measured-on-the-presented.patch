@@ -1,4 +1,4 @@
-From 621a84b186f9ffa5a21dd259e44e11075df14b5d Mon Sep 17 00:00:00 2001
+From c5024cdb74433b6c5d2e07cbd991543f2ca209bf Mon Sep 17 00:00:00 2001
 From: nova <nova@localhost>
 Date: Mon, 30 Nov 2026 13:20:36 +0000
 Subject: [PATCH] radv/xclipse: Vigie, flicker measured on the presented image
@@ -14,13 +14,31 @@ reference: 59 of 60 injected glitches found). The host reads the tiles
 back a few presents later, never waiting, and computes one flicker
 energy per frame.
 
+Cost. The detector does not run on every present: it runs in bursts
+(3 presents give one measure, 4 to 12 per burst), one burst every P
+presents, P chosen from its own GPU time (two timestamps) so that it
+stays near 1 % of the frame time, near 0.5 % while nothing is to be
+searched. S2 no longer clears its slot (a header word says how many
+entries are valid), S3 tests its 9 candidate vectors in one pass with
+a tree reduction, S6 accumulates its tiles in shared memory.
+
 debug.radv_xclipse_vigie=log writes the energy every 10 s. =auto also
-searches a remedy when the 2 s mean goes above 0.10: periods with and
-without it alternate (blocks of 8 presents, A B B A, 2 dropped after
-each switch), a one-sided signed-rank test looks every 10 quads up to
-120; all remedies together, then each alone by rising cost, a remedy
-kept only once a second test confirms it. The result and the property
-line to apply it from launch go to the log (tag radv-xclipse-vigie).
+searches a remedy when the mean of the last 120 measured frames, or of
+the last 60, goes above 0.10. Periods with and without a remedy
+alternate (blocks of 8 presents, A B B A, 2 dropped after each switch);
+the detector runs on a share of the quads that keeps it near 4 % of
+the frame time. The flicker test is a one-sided signed-rank test with
+Pocock boundaries, one look every 5 quads up to 120 (2.098 for a first
+test, 2.699 for the confirmation: a useless remedy is kept with a
+probability below 0.25 %), stopped early for futility (conditional
+power below 10 %). The remedy's cost, the frame interval with and
+without it, must stay within a budget (3 % of the frame time, at least
+0.5 ms, debug.radv_xclipse_vigie_budget in thousandths); one quad above
+6 budgets or two above 3 stop the test at once. After 3 searches
+without a find, the next one waits an hour unless the flicker doubles.
+The result and the property line to apply it from launch go to the log
+(tag radv-xclipse-vigie).
+
 Remedies, none of which changes a correct rendering: r1 full barriers,
 r2 full barrier around renderings and before dispatches, r3 caches
 written back and invalidated at the end of each command buffer, r4 no
@@ -28,19 +46,19 @@ fast clears, r5 no primitive binning. debug.radv_xclipse_vigie_fix
 applies some from launch (e.g. r4,r5).
 
 Off by default: nothing is recorded and nothing changes unless one of
-the two properties is set.
+the properties is set.
 ---
  src/amd/vulkan/meson.build                    |   3 +
  src/amd/vulkan/meta/radv_meta.h               |   1 +
  src/amd/vulkan/meta/radv_meta_clear.c         |   6 +
- src/amd/vulkan/meta/radv_meta_xclipse_vigie.c | 912 ++++++++++++++++++
+ src/amd/vulkan/meta/radv_meta_xclipse_vigie.c | 989 ++++++++++++++++++
  src/amd/vulkan/radv_android.c                 |   1 +
- src/amd/vulkan/radv_cmd_buffer.c              |  49 +
+ src/amd/vulkan/radv_cmd_buffer.c              |  57 +
  src/amd/vulkan/radv_device.c                  |   5 +
  src/amd/vulkan/radv_device.h                  |   2 +
- src/amd/vulkan/radv_xclipse_vigie.c           | 517 ++++++++++
- src/amd/vulkan/radv_xclipse_vigie.h           | 145 +++
- 10 files changed, 1641 insertions(+)
+ src/amd/vulkan/radv_xclipse_vigie.c           | 916 ++++++++++++++++
+ src/amd/vulkan/radv_xclipse_vigie.h           | 210 ++++
+ 10 files changed, 2190 insertions(+)
  create mode 100644 src/amd/vulkan/meta/radv_meta_xclipse_vigie.c
  create mode 100644 src/amd/vulkan/radv_xclipse_vigie.c
  create mode 100644 src/amd/vulkan/radv_xclipse_vigie.h
@@ -104,10 +122,10 @@ index 2c5bdde..df93e3e 100644
        return false;
 diff --git a/src/amd/vulkan/meta/radv_meta_xclipse_vigie.c b/src/amd/vulkan/meta/radv_meta_xclipse_vigie.c
 new file mode 100644
-index 0000000..beac162
+index 0000000..b052d76
 --- /dev/null
 +++ b/src/amd/vulkan/meta/radv_meta_xclipse_vigie.c
-@@ -0,0 +1,912 @@
+@@ -0,0 +1,989 @@
 +/*
 + * Copyright © 2026 Nova contributors
 + *
@@ -125,15 +143,20 @@ index 0000000..beac162
 + *       against the newest kept layer (duplicate test)
 + *   S1b luma at 1/2 and 1/4 of the staging layer
 + *   S2  (one invocation) a duplicate leaves the history alone; otherwise the staging layer becomes
-+ *       the newest one, a frame number is given, and once three layers are kept the tile slot of
-+ *       the frame before the newest is cleared
++ *       the newest one, a frame number is given and the header of its tile slot is written
 + *   S3  (one workgroup) global shift of the newest layer against the previous one, 1/4 (+-4) then
-+ *       1/2 and 1/1 (+-1), by mean absolute luma difference over the overlap + 1e-4 |g|
++ *       1/2 and 1/1 (+-1), by mean absolute luma difference over the overlap + 1e-4 |g|. The 256
++ *       lanes walk the pixels once per batch of 9 candidate shifts and the 9 sums are reduced in
++ *       a tree, so a level costs about one pass over the image instead of one per candidate.
 + *   S4  3x3 min / max of the newest layer
 + *   S5  per 4x4 block of B (the layer before the newest), the vector to A (before B) around g(B) and
 + *       to C (the newest) around -g(C), +-3, by block sum of |luma difference| + 1e-3 |v - centre|
 + *   S6  per pixel of B: range violation against A and C through the 9 neighbouring block vectors,
-+ *       margin, per 8x8 tile peak (atomic max) and bright / dark mass (atomic add, x4096)
++ *       margin; per 8x8 tile (one workgroup) peak and bright / dark mass (x4096) gathered in shared
++ *       memory, then written once by the workgroup: no clearing pass and no global atomics per pixel
++ *
++ * Bit 31 of the present word marks the first frame after a gap (the detector does not run on
++ * every present): the kept layers are then too old, and the history starts again.
 + */
 +
 +#include "nir/radv_meta_nir.h"
@@ -141,6 +164,7 @@ index 0000000..beac162
 +#include "radv_buffer.h"
 +#include "radv_cs.h"
 +#include "radv_meta.h"
++#include "radv_query.h"
 +#include "radv_xclipse_vigie.h"
 +#include "util/u_atomic.h"
 +#include "vk_format.h"
@@ -273,6 +297,20 @@ index 0000000..beac162
 +   return nir_fadd(b, nir_fadd(b, nir_channel(b, a, 0), nir_channel(b, a, 1)), nir_channel(b, a, 2));
 +}
 +
++/* The history starts again on this frame (bit 31 of the present word). */
++static nir_def *
++vigie_reset(struct vigie_b *v)
++{
++   return nir_ine_imm(&v->b, nir_iand_imm(&v->b, v->pc[PC_PRESENT], RADV_XCLIPSE_VIGIE_RESET_BIT), 0);
++}
++
++/* Layers kept before this frame, 0 after a gap. */
++static nir_def *
++vigie_count(struct vigie_b *v)
++{
++   return nir_bcsel(&v->b, vigie_reset(v), nir_imm_int(&v->b, 0), ctl(v, CTL_COUNT));
++}
++
 +/* ---- S1: box mean of the presented image ------------------------------------------------------ */
 +static nir_shader *
 +build_s1(void)
@@ -309,7 +347,7 @@ index 0000000..beac162
 +      st(b, v.dev, elem_off(b, zero, staging, x, y, v.w, v.h, 16),
 +         nir_vec4(b, nir_channel(b, rgb, 0), nir_channel(b, rgb, 1), nir_channel(b, rgb, 2), luma));
 +
-+      nir_push_if(b, nir_ine_imm(b, ctl(&v, CTL_COUNT), 0));
++      nir_push_if(b, nir_ine_imm(b, vigie_count(&v), 0));
 +      {
 +         nir_def *old = ld(b, v.dev, nir_iadd_imm(b, elem_off(b, zero, newest, x, y, v.w, v.h, 16), 12), 1);
 +         nir_def *d = nir_fabs(b, nir_fsub(b, luma, old));
@@ -372,10 +410,11 @@ index 0000000..beac162
 +   vigie_begin(&v, "s2", 1, 1);
 +   nir_builder *b = &v.b;
 +
-+   nir_def *count = ctl(&v, CTL_COUNT);
++   nir_def *count = vigie_count(&v);
 +   nir_def *dup = ctl(&v, CTL_DUPMAX);
 +   nir_def *commit = nir_ior(b, nir_ieq_imm(b, count, 0), nir_fge_imm(b, dup, RADV_XCLIPSE_VIGIE_DUP));
 +   nir_def *isnew_addr = va(b, v.host, nir_imm_int(b, CTL_ISNEW * 4));
++   nir_def *present = nir_iand_imm(b, v.pc[PC_PRESENT], ~RADV_XCLIPSE_VIGIE_RESET_BIT);
 +
 +   nir_push_if(b, commit);
 +   {
@@ -386,7 +425,7 @@ index 0000000..beac162
 +      st(b, v.host, nir_imm_int(b, CTL_COUNT * 4), ncount);
 +      st(b, v.host, nir_imm_int(b, CTL_SERIAL * 4), serial);
 +      nir_store_global(b, nir_imm_int(b, 1), isnew_addr, .align_mul = 4);
-+      st(b, v.host, nir_imul_imm(b, nir_iadd_imm(b, newest, CTL_PRESENT), 4), v.pc[PC_PRESENT]);
++      st(b, v.host, nir_imul_imm(b, nir_iadd_imm(b, newest, CTL_PRESENT), 4), present);
 +      /* the first kept layer has no shift */
 +      nir_push_if(b, nir_ieq_imm(b, count, 0));
 +      {
@@ -394,29 +433,15 @@ index 0000000..beac162
 +      }
 +      nir_pop_if(b, NULL);
 +
-+      nir_push_if(b, nir_ieq_imm(b, ncount, 3));
-+      {
-+         /* tile slot of this frame's B */
-+         nir_def *tw = nir_ushr_imm(b, nir_iadd_imm(b, v.w, 7), 3), *th = nir_ushr_imm(b, nir_iadd_imm(b, v.h, 7), 3);
-+         nir_def *words = nir_imul_imm(b, nir_imul(b, tw, th), 3);
-+         nir_def *base = nir_iadd(b, nir_imm_int(b, RADV_XCLIPSE_VIGIE_CTL_BYTES),
-+                                  nir_imul(b, nir_iand_imm(b, serial, RADV_XCLIPSE_VIGIE_RING - 1),
-+                                           v.pc[PC_SLOT_BYTES]));
-+         nir_def *bslot = nir_iand_imm(b, nir_iadd_imm(b, newest, 3), 3);
-+         st(b, v.host, base, nir_vec4(b, serial, ctl_at(&v, nir_iadd_imm(b, bslot, CTL_PRESENT)), nir_imm_int(b, 0),
-+                                      nir_imm_int(b, 0)));
-+         nir_variable *i = nir_local_variable_create(b->impl, glsl_uint_type(), "i");
-+         nir_store_var(b, i, nir_imm_int(b, 0), 1);
-+         nir_loop *loop = nir_push_loop(b);
-+         {
-+            nir_def *iv = nir_load_var(b, i);
-+            nir_break_if(b, nir_uge(b, iv, words));
-+            st(b, v.host, nir_iadd(b, base, nir_imul_imm(b, nir_iadd_imm(b, iv, 4), 4)), nir_imm_int(b, 0));
-+            nir_store_var(b, i, nir_iadd_imm(b, iv, 1), 1);
-+         }
-+         nir_pop_loop(b, loop);
-+      }
-+      nir_pop_if(b, NULL);
++      /* Header of the tile slot of this frame's B: (serial, present of B, workgroups done, present
++       * measured). S6 writes every tile of the slot, so nothing is cleared; with fewer than three
++       * layers S6 does not run and the slot is marked empty (UINT32_MAX), so that the host goes on
++       * at once instead of waiting for it. */
++      nir_def *base = nir_iadd(b, nir_imm_int(b, RADV_XCLIPSE_VIGIE_CTL_BYTES),
++                               nir_imul(b, nir_iand_imm(b, serial, RADV_XCLIPSE_VIGIE_RING - 1), v.pc[PC_SLOT_BYTES]));
++      nir_def *bslot = nir_iand_imm(b, nir_iadd_imm(b, newest, 3), 3);
++      nir_def *done = nir_bcsel(b, nir_ieq_imm(b, ncount, 3), nir_imm_int(b, 0), nir_imm_int(b, -1));
++      st(b, v.host, base, nir_vec4(b, serial, ctl_at(&v, nir_iadd_imm(b, bslot, CTL_PRESENT)), done, present));
 +   }
 +   nir_push_else(b, NULL);
 +   {
@@ -429,19 +454,39 @@ index 0000000..beac162
 +
 +/* ---- S3: global shift --------------------------------------------------------------------------- */
 +#define S3_LANES 256
++#define S3_K     9 /* candidate shifts summed in one pass over the pixels */
++
++static void
++s3_barrier(nir_builder *b)
++{
++   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
++               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
++}
 +
 +/* One level of the coarse-to-fine search: the shift (gy, gx) within +-r of (cy, cx) minimising the
 + * mean |b(x) - a(x - g)| over the overlap + 1e-4 (|gy| + |gx|). a and b are W x H float arrays at
 + * byte offsets a_off and b_off with elements elem_bytes apart (the value at byte 0 of each, or at
-+ * byte 12 for the luma of the rgb+luma layers, through val_off). Returns (gy, gx), uniform. */
++ * byte 12 for the luma of the rgb+luma layers, through val_off). Returns (gy, gx), uniform.
++ *
++ * The (2r+1)^2 candidates go by batches of S3_K = 9 (one row of 9 for r = 4, the 3 x 3 square for
++ * r = 1). The 256 lanes form a 16 x 16 grid that walks the image once per batch: each pixel of b is
++ * read once and compared with the 9 shifted pixels of a (read at a clamped address, counted only
++ * inside the overlap). The 256 x 9 partial sums are then added in a tree in shared memory (8
++ * levels), and lane 0 keeps the best candidate in the original order (row by row, strict <). */
 +static nir_def *
 +s3_level(nir_builder *b, nir_def *dev, nir_def *a_off, nir_def *b_off, nir_def *w, nir_def *h, unsigned elem_bytes,
 +         unsigned val_off, nir_def *cy, nir_def *cx, int r)
 +{
 +   const unsigned side = 2 * r + 1;
++   const unsigned rpb = S3_K / side;   /* candidate rows in a batch */
++   const unsigned nbatch = side / rpb; /* batches */
++   assert(rpb * side == S3_K && nbatch * rpb == side);
++
 +   nir_def *lane = nir_load_local_invocation_index(b);
-+   nir_def *n = nir_imul(b, w, h);
++   nir_def *lx = nir_iand_imm(b, lane, 15), *ly = nir_ushr_imm(b, lane, 4);
 +   nir_def *half_w = nir_ushr_imm(b, w, 1), *half_h = nir_ushr_imm(b, h, 1);
++   nir_def *w1 = nir_iadd_imm(b, w, -1), *h1 = nir_iadd_imm(b, h, -1);
++   nir_def *fzero = nir_imm_float(b, 0);
 +
 +   nir_variable *best = nir_local_variable_create(b->impl, glsl_float_type(), "best");
 +   nir_variable *bgy = nir_local_variable_create(b->impl, glsl_int_type(), "bgy");
@@ -450,89 +495,111 @@ index 0000000..beac162
 +   nir_store_var(b, bgy, cy, 1);
 +   nir_store_var(b, bgx, cx, 1);
 +
-+   nir_variable *c = nir_local_variable_create(b->impl, glsl_uint_type(), "c");
-+   nir_store_var(b, c, nir_imm_int(b, 0), 1);
-+   nir_loop *cl = nir_push_loop(b);
-+   {
-+      nir_def *cv = nir_load_var(b, c);
-+      nir_break_if(b, nir_uge_imm(b, cv, side * side));
-+      nir_def *gy = nir_iadd(b, cy, nir_iadd_imm(b, nir_udiv_imm(b, cv, side), -r));
-+      nir_def *gx = nir_iadd(b, cx, nir_iadd_imm(b, nir_umod_imm(b, cv, side), -r));
++   nir_variable *acc[S3_K];
++   for (unsigned k = 0; k < S3_K; k++)
++      acc[k] = nir_local_variable_create(b->impl, glsl_float_type(), "acc");
++   nir_variable *bi = nir_local_variable_create(b->impl, glsl_uint_type(), "bi");
++   nir_variable *yv = nir_local_variable_create(b->impl, glsl_uint_type(), "yv");
++   nir_variable *xv = nir_local_variable_create(b->impl, glsl_uint_type(), "xv");
 +
-+      /* this lane's partial sum over pixels lane, lane + 256, ... */
-+      nir_variable *sum = nir_local_variable_create(b->impl, glsl_float_type(), "sum");
-+      nir_variable *i = nir_local_variable_create(b->impl, glsl_uint_type(), "i");
-+      nir_store_var(b, sum, nir_imm_float(b, 0), 1);
-+      nir_store_var(b, i, lane, 1);
-+      nir_loop *pl = nir_push_loop(b);
++   nir_store_var(b, bi, nir_imm_int(b, 0), 1);
++   nir_loop *bl = nir_push_loop(b);
++   {
++      nir_def *biv = nir_load_var(b, bi);
++      nir_break_if(b, nir_uge_imm(b, biv, nbatch));
++      /* first candidate row of the batch */
++      nir_def *gy0 = nir_iadd(b, cy, nir_iadd_imm(b, nir_imul_imm(b, biv, rpb), -r));
++      nir_def *gy[S3_K], *gx[S3_K];
++      for (unsigned k = 0; k < S3_K; k++) {
++         gy[k] = nir_iadd_imm(b, gy0, k / side);
++         gx[k] = nir_iadd_imm(b, cx, (int)(k % side) - r);
++         nir_store_var(b, acc[k], fzero, 1);
++      }
++
++      nir_store_var(b, yv, ly, 1);
++      nir_loop *yl = nir_push_loop(b);
 +      {
-+         nir_def *iv = nir_load_var(b, i);
-+         nir_break_if(b, nir_uge(b, iv, n));
-+         nir_def *x = nir_umod(b, iv, w), *y = nir_udiv(b, iv, w);
-+         nir_def *ax = nir_isub(b, x, gx), *ay = nir_isub(b, y, gy);
-+         nir_def *inside = nir_iand(b, nir_iand(b, nir_ige_imm(b, ax, 0), nir_ilt(b, ax, w)),
-+                                    nir_iand(b, nir_ige_imm(b, ay, 0), nir_ilt(b, ay, h)));
-+         nir_push_if(b, inside);
++         nir_def *y = nir_load_var(b, yv);
++         nir_break_if(b, nir_uge(b, y, h));
++         nir_store_var(b, xv, lx, 1);
++         nir_loop *xl = nir_push_loop(b);
 +         {
-+            nir_def *bv = ld(b, dev, nir_iadd_imm(b, nir_iadd(b, b_off, nir_imul_imm(b, iv, elem_bytes)), val_off), 1);
-+            nir_def *ai = nir_iadd(b, nir_imul(b, ay, w), ax);
-+            nir_def *av = ld(b, dev, nir_iadd_imm(b, nir_iadd(b, a_off, nir_imul_imm(b, ai, elem_bytes)), val_off), 1);
-+            nir_store_var(b, sum, nir_fadd(b, nir_load_var(b, sum), nir_fabs(b, nir_fsub(b, bv, av))), 1);
++            nir_def *x = nir_load_var(b, xv);
++            nir_break_if(b, nir_uge(b, x, w));
++            nir_def *bv = ld(b, dev, nir_iadd_imm(b, nir_iadd(b, b_off, nir_imul_imm(b, nir_iadd(b, nir_imul(b, y, w), x),
++                                                                                       elem_bytes)),
++                                                  val_off),
++                             1);
++            for (unsigned k = 0; k < S3_K; k++) {
++               nir_def *ax = nir_isub(b, x, gx[k]), *ay = nir_isub(b, y, gy[k]);
++               nir_def *inside = nir_iand(b, nir_ult(b, ax, w), nir_ult(b, ay, h)); /* unsigned: also >= 0 */
++               nir_def *cxa = nir_imin(b, nir_imax(b, ax, nir_imm_int(b, 0)), w1);
++               nir_def *cya = nir_imin(b, nir_imax(b, ay, nir_imm_int(b, 0)), h1);
++               nir_def *av = ld(b, dev, nir_iadd_imm(b, nir_iadd(b, a_off, nir_imul_imm(b, nir_iadd(b, nir_imul(b, cya, w), cxa),
++                                                                                          elem_bytes)),
++                                                     val_off),
++                                1);
++               nir_def *d = nir_bcsel(b, inside, nir_fabs(b, nir_fsub(b, bv, av)), fzero);
++               nir_store_var(b, acc[k], nir_fadd(b, nir_load_var(b, acc[k]), d), 1);
++            }
++            nir_store_var(b, xv, nir_iadd_imm(b, x, 16), 1);
++         }
++         nir_pop_loop(b, xl);
++         nir_store_var(b, yv, nir_iadd_imm(b, y, 16), 1);
++      }
++      nir_pop_loop(b, yl);
++
++      /* tree: shared[k][lane] */
++      for (unsigned k = 0; k < S3_K; k++)
++         nir_store_shared(b, nir_load_var(b, acc[k]), nir_imul_imm(b, nir_iadd_imm(b, lane, k * S3_LANES), 4), .base = 0,
++                          .align_mul = 4);
++      s3_barrier(b);
++      for (unsigned stride = S3_LANES / 2; stride >= 1; stride /= 2) {
++         nir_push_if(b, nir_ult_imm(b, lane, stride));
++         {
++            for (unsigned k = 0; k < S3_K; k++) {
++               nir_def *o = nir_imul_imm(b, nir_iadd_imm(b, lane, k * S3_LANES), 4);
++               nir_def *s0 = nir_load_shared(b, 1, 32, o, .base = 0, .align_mul = 4);
++               nir_def *s1 = nir_load_shared(b, 1, 32, o, .base = stride * 4, .align_mul = 4);
++               nir_store_shared(b, nir_fadd(b, s0, s1), o, .base = 0, .align_mul = 4);
++            }
 +         }
 +         nir_pop_if(b, NULL);
-+         nir_store_var(b, i, nir_iadd_imm(b, iv, S3_LANES), 1);
++         s3_barrier(b);
 +      }
-+      nir_pop_loop(b, pl);
 +
-+      nir_store_shared(b, nir_load_var(b, sum), nir_imul_imm(b, lane, 4), .base = 0, .align_mul = 4);
-+      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
-+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
 +      nir_push_if(b, nir_ieq_imm(b, lane, 0));
 +      {
-+         nir_variable *k = nir_local_variable_create(b->impl, glsl_uint_type(), "k");
-+         nir_variable *acc = nir_local_variable_create(b->impl, glsl_float_type(), "acc");
-+         nir_store_var(b, k, nir_imm_int(b, 0), 1);
-+         nir_store_var(b, acc, nir_imm_float(b, 0), 1);
-+         nir_loop *kl = nir_push_loop(b);
-+         {
-+            nir_def *kv = nir_load_var(b, k);
-+            nir_break_if(b, nir_uge_imm(b, kv, S3_LANES));
-+            nir_def *s = nir_load_shared(b, 1, 32, nir_imul_imm(b, kv, 4), .base = 0, .align_mul = 4);
-+            nir_store_var(b, acc, nir_fadd(b, nir_load_var(b, acc), s), 1);
-+            nir_store_var(b, k, nir_iadd_imm(b, kv, 1), 1);
++         for (unsigned k = 0; k < S3_K; k++) {
++            nir_def *sum = nir_load_shared(b, 1, 32, nir_imm_int(b, k * S3_LANES * 4), .base = 0, .align_mul = 4);
++            nir_def *agy = nir_iabs(b, gy[k]), *agx = nir_iabs(b, gx[k]);
++            nir_def *cnt = nir_imul(b, nir_isub(b, h, agy), nir_isub(b, w, agx));
++            nir_def *cost = nir_fadd(b, nir_fdiv(b, sum, nir_u2f32(b, nir_imax(b, cnt, nir_imm_int(b, 1)))),
++                                     nir_fmul_imm(b, nir_i2f32(b, nir_iadd(b, agy, agx)), 1e-4f));
++            nir_def *bad = nir_ior(b, nir_ige(b, agy, half_h), nir_ige(b, agx, half_w));
++            cost = nir_bcsel(b, bad, nir_imm_float(b, 1e9f), cost);
++            nir_def *better = nir_flt(b, cost, nir_load_var(b, best));
++            nir_store_var(b, best, nir_bcsel(b, better, cost, nir_load_var(b, best)), 1);
++            nir_store_var(b, bgy, nir_bcsel(b, better, gy[k], nir_load_var(b, bgy)), 1);
++            nir_store_var(b, bgx, nir_bcsel(b, better, gx[k], nir_load_var(b, bgx)), 1);
 +         }
-+         nir_pop_loop(b, kl);
-+
-+         nir_def *agy = nir_iabs(b, gy), *agx = nir_iabs(b, gx);
-+         nir_def *cnt = nir_imul(b, nir_isub(b, h, agy), nir_isub(b, w, agx));
-+         nir_def *cost = nir_fadd(b, nir_fdiv(b, nir_load_var(b, acc), nir_u2f32(b, nir_imax(b, cnt, nir_imm_int(b, 1)))),
-+                                  nir_fmul_imm(b, nir_i2f32(b, nir_iadd(b, agy, agx)), 1e-4f));
-+         nir_def *bad = nir_ior(b, nir_ige(b, agy, half_h), nir_ige(b, agx, half_w));
-+         cost = nir_bcsel(b, bad, nir_imm_float(b, 1e9f), cost);
-+         nir_def *better = nir_flt(b, cost, nir_load_var(b, best));
-+         nir_store_var(b, best, nir_bcsel(b, better, cost, nir_load_var(b, best)), 1);
-+         nir_store_var(b, bgy, nir_bcsel(b, better, gy, nir_load_var(b, bgy)), 1);
-+         nir_store_var(b, bgx, nir_bcsel(b, better, gx, nir_load_var(b, bgx)), 1);
 +      }
 +      nir_pop_if(b, NULL);
-+      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
-+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
-+      nir_store_var(b, c, nir_iadd_imm(b, cv, 1), 1);
++      s3_barrier(b); /* the next batch overwrites the sums */
++      nir_store_var(b, bi, nir_iadd_imm(b, biv, 1), 1);
 +   }
-+   nir_pop_loop(b, cl);
++   nir_pop_loop(b, bl);
 +
 +   /* broadcast lane 0's result */
 +   nir_push_if(b, nir_ieq_imm(b, lane, 0));
 +   {
-+      nir_store_shared(b, nir_vec2(b, nir_load_var(b, bgy), nir_load_var(b, bgx)), nir_imm_int(b, S3_LANES * 4),
-+                       .base = 0, .align_mul = 8);
++      nir_store_shared(b, nir_vec2(b, nir_load_var(b, bgy), nir_load_var(b, bgx)),
++                       nir_imm_int(b, S3_K * S3_LANES * 4), .base = 0, .align_mul = 8);
 +   }
 +   nir_pop_if(b, NULL);
-+   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
-+               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
-+   nir_def *g = nir_load_shared(b, 2, 32, nir_imm_int(b, S3_LANES * 4), .base = 0, .align_mul = 8);
-+   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
-+               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
++   s3_barrier(b);
++   nir_def *g = nir_load_shared(b, 2, 32, nir_imm_int(b, S3_K * S3_LANES * 4), .base = 0, .align_mul = 8);
++   s3_barrier(b);
 +   return g;
 +}
 +
@@ -542,7 +609,7 @@ index 0000000..beac162
 +   struct vigie_b v;
 +   vigie_begin(&v, "s3", S3_LANES, 1);
 +   nir_builder *b = &v.b;
-+   b->shader->info.shared_size = S3_LANES * 4 + 16;
++   b->shader->info.shared_size = S3_K * S3_LANES * 4 + 16;
 +
 +   nir_def *run = nir_iand(b, nir_ine_imm(b, ctl(&v, CTL_ISNEW), 0), nir_uge_imm(b, ctl(&v, CTL_COUNT), 2));
 +   nir_push_if(b, run);
@@ -744,6 +811,7 @@ index 0000000..beac162
 +   struct vigie_b v;
 +   vigie_begin(&v, "s6", 8, 8);
 +   nir_builder *b = &v.b;
++   b->shader->info.shared_size = 16;
 +
 +   nir_def *bw = nir_ushr_imm(b, nir_iadd_imm(b, v.w, VIGIE_BS - 1), 2);
 +   nir_def *bh = nir_ushr_imm(b, nir_iadd_imm(b, v.h, VIGIE_BS - 1), 2);
@@ -753,12 +821,18 @@ index 0000000..beac162
 +   nir_def *x = nir_channel(b, id, 0), *y = nir_channel(b, id, 1);
 +   nir_def *go = nir_iand(b, nir_ine_imm(b, ctl(&v, CTL_ISNEW), 0), nir_uge_imm(b, ctl(&v, CTL_COUNT), 3));
 +
-+   nir_push_if(b, go); /* uniform: the barrier below is reached by the whole workgroup or by none of it */
++   nir_def *lane = nir_load_local_invocation_index(b);
++
++   nir_push_if(b, go); /* uniform: the barriers below are reached by the whole workgroup or by none of it */
 +   {
-+      nir_def *serial = ctl(&v, CTL_SERIAL);
-+      nir_def *base = nir_iadd(b, nir_imm_int(b, RADV_XCLIPSE_VIGIE_CTL_BYTES),
-+                               nir_imul(b, nir_iand_imm(b, serial, RADV_XCLIPSE_VIGIE_RING - 1), v.pc[PC_SLOT_BYTES]));
-+      nir_def *ntiles = nir_imul(b, tw, th);
++      /* shared: peak (float bits, umax), bright mass, dark mass */
++      nir_push_if(b, nir_ieq_imm(b, lane, 0));
++      {
++         nir_store_shared(b, nir_imm_ivec3(b, 0, 0, 0), nir_imm_int(b, 0), .base = 0, .align_mul = 4);
++      }
++      nir_pop_if(b, NULL);
++      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
++                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
 +
 +      nir_push_if(b, nir_iand(b, nir_ult(b, x, v.w), nir_ult(b, y, v.h)));
 +      {
@@ -783,23 +857,34 @@ index 0000000..beac162
 +
 +         nir_push_if(b, nir_fgt_imm(b, marg, RADV_XCLIPSE_VIGIE_DELTA));
 +         {
-+            nir_def *t = nir_iadd(b, nir_imul(b, nir_ushr_imm(b, y, 3), tw), nir_ushr_imm(b, x, 3));
-+            nir_def *pk_off = nir_iadd(b, base, nir_imul_imm(b, nir_iadd_imm(b, t, 4), 4));
-+            nir_global_atomic(b, 32, va(b, v.host, pk_off), marg, .atomic_op = nir_atomic_op_umax);
++            /* marg > 0: its bits order like the value */
++            nir_shared_atomic(b, 32, nir_imm_int(b, 0), marg, .atomic_op = nir_atomic_op_umax);
 +            nir_def *q = nir_f2u32(b, nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, marg, RADV_XCLIPSE_VIGIE_FIX), 0.5f)));
-+            nir_def *arr = nir_bcsel(b, nir_fgt_imm(b, sg, 0.0f), nir_imm_int(b, 1), nir_imm_int(b, 2));
-+            nir_def *m_off = nir_iadd(b, base, nir_imul_imm(b, nir_iadd_imm(b, nir_iadd(b, nir_imul(b, arr, ntiles), t), 4), 4));
-+            nir_global_atomic(b, 32, va(b, v.host, m_off), q, .atomic_op = nir_atomic_op_iadd);
++            nir_def *m_off = nir_bcsel(b, nir_fgt_imm(b, sg, 0.0f), nir_imm_int(b, 4), nir_imm_int(b, 8));
++            nir_shared_atomic(b, 32, m_off, q, .atomic_op = nir_atomic_op_iadd);
 +         }
 +         nir_pop_if(b, NULL);
 +      }
 +      nir_pop_if(b, NULL);
++      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
++                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
 +
-+      /* the workgroup's atomics are done: count it */
-+      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_DEVICE,
-+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_global);
-+      nir_push_if(b, nir_ieq_imm(b, nir_load_local_invocation_index(b), 0));
++      /* one workgroup = one 8x8 tile: its three words, then the count of workgroups done */
++      nir_push_if(b, nir_ieq_imm(b, lane, 0));
 +      {
++         nir_def *serial = ctl(&v, CTL_SERIAL);
++         nir_def *base = nir_iadd(b, nir_imm_int(b, RADV_XCLIPSE_VIGIE_CTL_BYTES),
++                                  nir_imul(b, nir_iand_imm(b, serial, RADV_XCLIPSE_VIGIE_RING - 1), v.pc[PC_SLOT_BYTES]));
++         nir_def *ntiles = nir_imul(b, tw, th);
++         nir_def *wg = nir_load_workgroup_id(b);
++         nir_def *t = nir_iadd(b, nir_imul(b, nir_channel(b, wg, 1), tw), nir_channel(b, wg, 0));
++         nir_def *sums = nir_load_shared(b, 3, 32, nir_imm_int(b, 0), .base = 0, .align_mul = 4);
++         for (unsigned i = 0; i < 3; i++) {
++            nir_def *off = nir_iadd(b, base, nir_imul_imm(b, nir_iadd_imm(b, nir_iadd(b, nir_imul_imm(b, ntiles, i), t), 4), 4));
++            st(b, v.host, off, nir_channel(b, sums, i));
++         }
++         nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_DEVICE,
++                     .memory_semantics = NIR_MEMORY_RELEASE, .memory_modes = nir_var_mem_global);
 +         nir_global_atomic(b, 32, va(b, v.host, nir_iadd_imm(b, base, 8)), nir_imm_int(b, 1),
 +                           .atomic_op = nir_atomic_op_iadd);
 +      }
@@ -905,10 +990,9 @@ index 0000000..beac162
 +/* ---- the hook --------------------------------------------------------------------------------------- */
 +void
 +radv_xclipse_vigie_detect(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image,
-+                          const VkImageSubresourceRange *range, VkImageLayout layout)
++                          const VkImageSubresourceRange *range, VkImageLayout layout, uint32_t present_word)
 +{
 +   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
-+   struct radv_xclipse_vigie *g = &device->xclipse_vigie;
 +   VkFormat view_format;
 +
 +   if (image->vk.image_type != VK_IMAGE_TYPE_2D || image->vk.samples != 1 ||
@@ -920,7 +1004,6 @@ index 0000000..beac162
 +   const uint32_t src_h = MAX2(image->vk.extent.height >> level, 1u);
 +
 +   struct radv_xclipse_vigie_res res;
-+   const uint32_t present = p_atomic_read(&g->present_count);
 +   if (!radv_xclipse_vigie_resources(device, src_w, src_h, &res))
 +      return;
 +
@@ -939,13 +1022,22 @@ index 0000000..beac162
 +   const uint32_t constants[16] = {
 +      [PC_DEV_LO] = dev_va,         [PC_DEV_HI] = dev_va >> 32,   [PC_HOST_LO] = host_va,
 +      [PC_HOST_HI] = host_va >> 32, [PC_W] = res.w,               [PC_H] = res.h,
-+      [PC_SRC_W] = src_w,           [PC_SRC_H] = src_h,           [PC_PRESENT] = present,
++      [PC_SRC_W] = src_w,           [PC_SRC_H] = src_h,           [PC_PRESENT] = present_word,
 +      [PC_LO_OFF] = res.lo_off,     [PC_HI_OFF] = res.hi_off,     [PC_L2_OFF] = res.l2_off,
 +      [PC_L4_OFF] = res.l4_off,     [PC_VA_OFF] = res.va_off,     [PC_VC_OFF] = res.vc_off,
 +      [PC_SLOT_BYTES] = res.slot_bytes,
 +   };
 +
++   /* GPU time of the detector: a timestamp once the work before it is done, one after it. The
++    * host turns the difference into the cost of a measured frame and spaces the measures so that
++    * their mean cost stays within about 1 % of the frame time. */
++   const uint64_t ts_va = host_va + RADV_XCLIPSE_VIGIE_TS_OFF + (present_word & (RADV_XCLIPSE_VIGIE_RING - 1)) * 16;
++
 +   radv_meta_begin(cmd_buffer);
++
++   radv_emit_cache_flush(cmd_buffer, false);
++   radeon_check_space(device->ws, cmd_buffer->cs->b, 28);
++   radv_write_timestamp(cmd_buffer, ts_va, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
 +
 +   const VkImageSubresourceRange view_range = {
 +      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
@@ -1016,6 +1108,9 @@ index 0000000..beac162
 +
 +   /* the host reads the tile slots a few frames later */
 +   cmd_buffer->state.flush_bits |= AC_BARRIER_WB_L2;
++   radv_emit_cache_flush(cmd_buffer, false);
++   radeon_check_space(device->ws, cmd_buffer->cs->b, 28);
++   radv_write_timestamp(cmd_buffer, ts_va + 8, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
 +
 +   radv_meta_end(cmd_buffer);
 +   radv_image_view_finish(&src_view);
@@ -1033,7 +1128,7 @@ index 088ce50..7609fa3 100644
     return vk_common_QueueSignalReleaseImageANDROID(queue_h, waitSemaphoreCount, pWaitSemaphores,
                                                     image_h, pNativeFenceFd);
 diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
-index 6f39995..dbe3f8f 100644
+index 6f39995..703f1cf 100644
 --- a/src/amd/vulkan/radv_cmd_buffer.c
 +++ b/src/amd/vulkan/radv_cmd_buffer.c
 @@ -3064,6 +3064,9 @@ radv_get_binning_state(struct radv_cmd_buffer *cmd_buffer)
@@ -1057,57 +1152,61 @@ index 6f39995..dbe3f8f 100644
        /* Flush noncoherent images when needed so we can assume they're clean on the start of a
         * command buffer.
         */
-@@ -11973,6 +11980,9 @@ radv_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pRe
+@@ -11973,6 +11980,10 @@ radv_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pRe
  {
     VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
  
 +   if (radv_xclipse_vigie_remedy(radv_cmd_buffer_device(cmd_buffer)) & RADV_XCLIPSE_VIGIE_R2)
-+      cmd_buffer->state.flush_bits |= RADV_XCLIPSE_VIGIE_FULL_FLUSH; /* Vigie remedy r2 */
++      cmd_buffer->state.flush_bits |= radv_xclipse_vigie_sync_flush(
++         radv_device_physical(radv_cmd_buffer_device(cmd_buffer))); /* Vigie remedy r2 */
 +
     if (unlikely(cmd_buffer->xprof_slot))
        radv_xprof_begin_rendering(cmd_buffer, pRenderingInfo);
  
-@@ -12008,6 +12018,9 @@ radv_CmdEndRendering2KHR(VkCommandBuffer commandBuffer, const VkRenderingEndInfo
+@@ -12008,6 +12019,10 @@ radv_CmdEndRendering2KHR(VkCommandBuffer commandBuffer, const VkRenderingEndInfo
     VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
  
     radv_cmd_buffer_end_rendering(cmd_buffer, pRenderingEndInfo);
 +
 +   if (radv_xclipse_vigie_remedy(radv_cmd_buffer_device(cmd_buffer)) & RADV_XCLIPSE_VIGIE_R2)
-+      cmd_buffer->state.flush_bits |= RADV_XCLIPSE_VIGIE_FULL_FLUSH; /* Vigie remedy r2 */
++      cmd_buffer->state.flush_bits |= radv_xclipse_vigie_sync_flush(
++         radv_device_physical(radv_cmd_buffer_device(cmd_buffer))); /* Vigie remedy r2 */
  }
  
  VKAPI_ATTR void VKAPI_CALL
-@@ -16651,6 +16664,8 @@ radv_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t base_x, uint32_t ba
+@@ -16651,6 +16666,9 @@ radv_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t base_x, uint32_t ba
     info.offsets[0] = base_x;
     info.offsets[1] = base_y;
     info.offsets[2] = base_z;
 +   if (radv_xclipse_vigie_remedy(radv_cmd_buffer_device(cmd_buffer)) & RADV_XCLIPSE_VIGIE_R2)
-+      cmd_buffer->state.flush_bits |= RADV_XCLIPSE_VIGIE_FULL_FLUSH; /* Vigie remedy r2 */
++      cmd_buffer->state.flush_bits |= radv_xclipse_vigie_sync_flush(
++         radv_device_physical(radv_cmd_buffer_device(cmd_buffer))); /* Vigie remedy r2 */
     radv_compute_dispatch(cmd_buffer, &info);
  }
  
-@@ -16678,6 +16693,8 @@ radv_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer, const VkDispatchIndi
+@@ -16678,6 +16696,9 @@ radv_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer, const VkDispatchIndi
  {
     VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
     struct radv_dispatch_info info = {.indirect_va = pInfo->addressRange.address};
 +   if (radv_xclipse_vigie_remedy(radv_cmd_buffer_device(cmd_buffer)) & RADV_XCLIPSE_VIGIE_R2)
-+      cmd_buffer->state.flush_bits |= RADV_XCLIPSE_VIGIE_FULL_FLUSH; /* Vigie remedy r2 */
++      cmd_buffer->state.flush_bits |= radv_xclipse_vigie_sync_flush(
++         radv_device_physical(radv_cmd_buffer_device(cmd_buffer))); /* Vigie remedy r2 */
  
     radv_compute_dispatch(cmd_buffer, &info);
  }
-@@ -17579,6 +17596,11 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -17579,6 +17600,11 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
     if (has_image_transitions ||
         (dst_stage_mask != VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT && dst_stage_mask != VK_PIPELINE_STAGE_2_NONE))
        radv_stage_flush(cmd_buffer, src_stage_mask, dst_stage_mask);
 +   if ((radv_xclipse_vigie_remedy(device) & RADV_XCLIPSE_VIGIE_R1) && cmd_buffer->qf != RADV_QUEUE_TRANSFER) {
-+      /* Vigie remedy r1: every barrier waits for everything and flushes every cache */
-+      src_flush_bits |= RADV_XCLIPSE_VIGIE_FULL_FLUSH;
-+      dst_flush_bits |= RADV_XCLIPSE_VIGIE_FULL_FLUSH;
++      /* Vigie remedy r1: every barrier waits for every stage and flushes the colour, depth and shader caches */
++      src_flush_bits |= radv_xclipse_vigie_sync_flush(radv_device_physical(device));
++      dst_flush_bits |= radv_xclipse_vigie_sync_flush(radv_device_physical(device));
 +   }
     cmd_buffer->state.flush_bits |= src_flush_bits;
  
     radv_gang_barrier(cmd_buffer, src_stage_mask, 0);
-@@ -17661,6 +17683,28 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -17661,6 +17687,32 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
     radv_describe_barrier_end(cmd_buffer);
  }
  
@@ -1119,6 +1218,10 @@ index 6f39995..dbe3f8f 100644
 +      if (b->newLayout != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR || b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
 +          b->oldLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR || !(b->subresourceRange.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT))
 +         continue;
++      /* the detector runs in bursts (radv_xclipse_vigie.h): nothing at all is added to the other presents */
++      uint32_t present_word;
++      if (!radv_xclipse_vigie_gate(radv_cmd_buffer_device(cmd_buffer), &present_word))
++         break;
 +      VK_FROM_HANDLE(radv_image, image, b->image);
 +      const VkImageSubresourceRange *range = &b->subresourceRange;
 +
@@ -1128,7 +1231,7 @@ index 6f39995..dbe3f8f 100644
 +         radv_src_access_flush(cmd_buffer, b->srcStageMask, b->srcAccessMask, 0, image, range) |
 +         radv_dst_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, 0,
 +                               image, range);
-+      radv_xclipse_vigie_detect(cmd_buffer, image, range, b->oldLayout);
++      radv_xclipse_vigie_detect(cmd_buffer, image, range, b->oldLayout, present_word);
 +      break;
 +   }
 +}
@@ -1136,7 +1239,7 @@ index 6f39995..dbe3f8f 100644
  VKAPI_ATTR void VKAPI_CALL
  radv_CmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo *pDependencyInfo)
  {
-@@ -17673,6 +17717,11 @@ radv_CmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo *
+@@ -17673,6 +17725,11 @@ radv_CmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo *
        barrier_reason = RGP_BARRIER_EXTERNAL_CMD_PIPELINE_BARRIER;
     }
  
@@ -1193,10 +1296,10 @@ index 7a9fab2..d2dcf76 100644
      * The first index is the sample index.
 diff --git a/src/amd/vulkan/radv_xclipse_vigie.c b/src/amd/vulkan/radv_xclipse_vigie.c
 new file mode 100644
-index 0000000..2ed5c33
+index 0000000..e265ed4
 --- /dev/null
 +++ b/src/amd/vulkan/radv_xclipse_vigie.c
-@@ -0,0 +1,517 @@
+@@ -0,0 +1,916 @@
 +/*
 + * Copyright © 2026 Nova contributors
 + * SPDX-License-Identifier: MIT
@@ -1216,6 +1319,7 @@ index 0000000..2ed5c33
 +#include <stdlib.h>
 +#include <string.h>
 +
++#include "util/bitscan.h"
 +#include "util/os_time.h"
 +#include "util/u_atomic.h"
 +
@@ -1224,17 +1328,81 @@ index 0000000..2ed5c33
 +#include <sys/system_properties.h>
 +#endif
 +
-+/* Remedies tried one by one, from the cheapest (assumed) to the most expensive. */
-+static const uint32_t vigie_order[] = {RADV_XCLIPSE_VIGIE_R4, RADV_XCLIPSE_VIGIE_R5, RADV_XCLIPSE_VIGIE_R3,
-+                                       RADV_XCLIPSE_VIGIE_R2, RADV_XCLIPSE_VIGIE_R1};
-+#define VIGIE_NORDER    5
-+#define VIGIE_TRIGGER   0.10f /* 2 s moving mean of the energy that starts a search */
-+#define VIGIE_LOOK      10    /* quads between two looks of the test */
-+#define VIGIE_MAXQ      120   /* quads before "no effect" (64 s at 60 presents a second) */
-+#define VIGIE_Z         2.638 /* one-sided normal quantile of 0.05 / 12 (Bonferroni over the looks) */
-+#define VIGIE_BLOCK     8     /* presents a block */
-+#define VIGIE_DROP      2     /* presents dropped after each switch */
-+#define VIGIE_LAG       16    /* presents after a quad's end before it is closed */
++/* Remedies tried one by one, from the cheapest (expected) to the most expensive: r3 adds a few flushes a
++ * frame, r4 and r5 change how passes write memory, r1 and r2 add a wait at every barrier or pass. */
++static const uint32_t vigie_order[] = {RADV_XCLIPSE_VIGIE_R3, RADV_XCLIPSE_VIGIE_R4, RADV_XCLIPSE_VIGIE_R5,
++                                       RADV_XCLIPSE_VIGIE_R1, RADV_XCLIPSE_VIGIE_R2};
++#define VIGIE_NORDER     5
++#define VIGIE_UNION      6     /* step of the test of the cheap remedies together */
++#define VIGIE_TRIGGER    0.10f /* moving mean of the energy that starts a search */
++#ifndef VIGIE_MAX_FAILS
++#define VIGIE_MAX_FAILS  3     /* searches without a find before a new one needs a stronger flicker */
++#endif
++#ifndef VIGIE_REARM
++#define VIGIE_REARM      2.0f  /* ... this many times the mean of the last one */
++#endif
++#ifndef VIGIE_GIVEUP_S
++#define VIGIE_GIVEUP_S   3600  /* ... or this many seconds later */
++#endif
++#ifndef VIGIE_RECENT
++#define VIGIE_RECENT     30    /* last measured frames that can end the lighter watch */
++#endif
++#ifndef VIGIE_QUIET
++#define VIGIE_QUIET      0.5f  /* share of VIGIE_DUTY the detector takes while there is nothing to search */
++#endif
++#define VIGIE_MIN_FRAMES 60    /* measured frames before the mean is trusted */
++#ifndef VIGIE_LOOK
++#define VIGIE_LOOK       5     /* quads measuring the flicker between two looks at it */
++#endif
++#define VIGIE_MAXQ       120   /* quads measuring the flicker before "no effect" (24 looks) */
++/* Group-sequential (Pocock) boundaries for 24 equally spaced looks of a one-sided test (Monte Carlo on
++ * the Brownian motion): the first test of a remedy at an overall 10 % (it only selects), its
++ * confirmation at 2.5 %, so that a remedy without effect is kept with a probability below 0.25 %. */
++#ifndef VIGIE_Z1
++#define VIGIE_Z1         2.098
++#endif
++#ifndef VIGIE_Z2
++#define VIGIE_Z2         2.699
++#endif
++#define VIGIE_ZC         2.0   /* the cost test: clearly above or below the budget */
++#ifndef VIGIE_FUT_MIN
++#define VIGIE_FUT_MIN    20    /* detector quads before the futility rule applies */
++#endif
++#ifndef VIGIE_FUT_Z
++#define VIGIE_FUT_Z      1.2816 /* futility: conditional power under the current trend below 10 % */
++#endif
++#define VIGIE_BLOCK      8     /* presents a block */
++#define VIGIE_QUAD       (4 * VIGIE_BLOCK)
++#define VIGIE_DROP       2     /* presents left out of the flicker after each switch */
++#define VIGIE_CLAG       3     /* presents left out of the cost after each switch (frames in flight) */
++#define VIGIE_LAG        16    /* presents after a quad's end before it is closed */
++#define VIGIE_DUTY       0.01f /* share of the frame time the detector may take outside tests */
++#define VIGIE_PERIOD0    16    /* period while the detector's time is unknown */
++#define VIGIE_PERIOD_MAX 64
++#define VIGIE_BURST_MIN  4     /* three new frames make one measure: 4 make two */
++#define VIGIE_BURST_MAX  12
++#define VIGIE_MIN_B      0.5f  /* the budget is never below this, in ms */
++#ifndef VIGIE_TEST_DUTY
++#define VIGIE_TEST_DUTY  0.04f /* share of the frame time the detector may take during a test */
++#endif
++#ifndef VIGIE_DUTY_MIN
++#define VIGIE_DUTY_MIN   0.25f /* the detector runs on at least this share of a test's quads */
++#endif
++#ifndef VIGIE_PROBE
++#define VIGIE_PROBE      2     /* first quads of a test without the detector: the cost comes first */
++#endif
++#ifndef VIGIE_PROBE_MAX
++#define VIGIE_PROBE_MAX  8     /* the detector starts after this many quads whatever the cost looks like */
++#endif
++#ifndef VIGIE_OVER2
++#define VIGIE_OVER2      3.0f  /* two quads both this many budgets above: stopped */
++#endif
++#ifndef VIGIE_OVER1
++#define VIGIE_OVER1      6.0f  /* one quad this many budgets above: stopped at once */
++#endif
++#ifndef VIGIE_PROBE_OK
++#define VIGIE_PROBE_OK   1.5f  /* ... or as soon as the median cost is below this many budgets */
++#endif
 +
 +static void PRINTFLIKE(1, 2)
 +vigie_log(const char *fmt, ...)
@@ -1303,6 +1471,11 @@ index 0000000..2ed5c33
 +   mtx_init(&g->mtx, mtx_plain);
 +   g->backoff_s = 60;
 +   g->maxq = VIGIE_MAXQ;
++   g->period = VIGIE_PERIOD0;
++   g->burst = VIGIE_BURST_MIN;
++
++   const char *bud = vigie_option("RADV_XCLIPSE_VIGIE_BUDGET", "debug.radv_xclipse_vigie_budget", buf, sizeof(buf));
++   g->budget = bud ? CLAMP(atoi(bud), 1, 1000) : 30;
 +
 +   const char *fix = vigie_option("RADV_XCLIPSE_VIGIE_FIX", "debug.radv_xclipse_vigie_fix", buf, sizeof(buf));
 +   g->base = vigie_parse_remedies(fix);
@@ -1317,10 +1490,11 @@ index 0000000..2ed5c33
 +   if (g->mode || g->base) {
 +      char names[32];
 +      vigie_remedy_names(g->base, names, sizeof(names));
-+      vigie_log("%s, remedies from launch: %s", g->mode == RADV_XCLIPSE_VIGIE_AUTO ? "auto"
-+                                                : g->mode == RADV_XCLIPSE_VIGIE_LOG  ? "log"
-+                                                                                      : "off",
-+                names);
++      vigie_log("%s, remedies from launch: %s, budget %u thousandths of the frame time",
++                g->mode == RADV_XCLIPSE_VIGIE_AUTO  ? "auto"
++                : g->mode == RADV_XCLIPSE_VIGIE_LOG ? "log"
++                                                    : "off",
++                names, g->budget);
 +   }
 +}
 +
@@ -1424,6 +1598,10 @@ index 0000000..2ed5c33
 +   g->have_res = true;
 +   g->last_serial = 0;
 +   g->ewin_n = g->ewin_i = 0;
++   g->ewin_sum = 0;
++   g->quiet = false;
++   g->rho_runs = p_atomic_read(&g->runs);
++   g->rho_serial = 0;
 +   *res = r;
 +   mtx_unlock(&g->mtx);
 +
@@ -1479,7 +1657,25 @@ index 0000000..2ed5c33
 +   return e;
 +}
 +
-+/* ---- controller --------------------------------------------------------------------------------- */
++/* ---- gate: which recorded presents run the detector -------------------------------------------- */
++bool
++radv_xclipse_vigie_gate(struct radv_device *device, uint32_t *present_word)
++{
++   struct radv_xclipse_vigie *g = &device->xclipse_vigie;
++   const uint32_t present = p_atomic_read(&g->present_count);
++   const uint32_t period = p_atomic_read(&g->period), burst = p_atomic_read(&g->burst);
++
++   if (!period || (period > 1 && present % period >= burst))
++      return false;
++   /* after a gap the frames kept on the GPU are too old to compare with: the history starts again */
++   const uint32_t prev = p_atomic_xchg(&g->det_last, present);
++   const bool reset = present - prev > 3;
++   p_atomic_inc(&g->runs);
++   *present_word = (present & ~RADV_XCLIPSE_VIGIE_RESET_BIT) | (reset ? RADV_XCLIPSE_VIGIE_RESET_BIT : 0);
++   return true;
++}
++
++/* ---- statistics --------------------------------------------------------------------------------- */
 +static int
 +vigie_cmp_abs(const void *a, const void *b)
 +{
@@ -1487,25 +1683,91 @@ index 0000000..2ed5c33
 +   return x < y ? -1 : x > y;
 +}
 +
-+/* One-sided signed-rank test that the paired differences (off - on) are positive. */
-+static bool
-+vigie_effective(const float *d, unsigned n)
++static int
++vigie_cmp(const void *a, const void *b)
 +{
-+   float v[RADV_XCLIPSE_VIGIE_QUADS];
++   const float x = *(const float *)a, y = *(const float *)b;
++   return x < y ? -1 : x > y;
++}
++
++/* Median of the finite values among v[0..n), NAN when there is none. */
++static float
++vigie_median(const float *v, unsigned n)
++{
++   float w[RADV_XCLIPSE_VIGIE_QUADS];
 +   unsigned m = 0;
-+   for (unsigned i = 0; i < n; i++)
-+      if (fabsf(d[i]) > 1e-9f)
-+         v[m++] = d[i];
-+   if (m < 6)
-+      return false;
-+   qsort(v, m, sizeof(v[0]), vigie_cmp_abs);
++   for (unsigned i = 0; i < n && m < RADV_XCLIPSE_VIGIE_QUADS; i++)
++      if (isfinite(v[i]))
++         w[m++] = v[i];
++   if (!m)
++      return NAN;
++   qsort(w, m, sizeof(w[0]), vigie_cmp);
++   return (m & 1) ? w[m / 2] : 0.5f * (w[m / 2 - 1] + w[m / 2]);
++}
++
++/* Signed-rank statistic (normal approximation, tied ranks averaged) that the values v_i - shift lean
++ * positive; *m_out: how many count (finite and not zero). Large positive: clearly above the shift,
++ * large negative: clearly below. */
++static double
++vigie_z(const float *v, unsigned n, float shift, unsigned *m_out)
++{
++   float w[RADV_XCLIPSE_VIGIE_QUADS];
++   unsigned m = 0;
++   for (unsigned i = 0; i < n && m < RADV_XCLIPSE_VIGIE_QUADS; i++) {
++      const float x = v[i] - shift;
++      if (isfinite(x) && fabsf(x) > 1e-9f)
++         w[m++] = x;
++   }
++   *m_out = m;
++   if (!m)
++      return 0.0;
++   qsort(w, m, sizeof(w[0]), vigie_cmp_abs);
 +   double wplus = 0;
-+   for (unsigned i = 0; i < m; i++)
-+      if (v[i] > 0)
-+         wplus += i + 1;
++   for (unsigned i = 0; i < m;) {
++      unsigned j = i + 1;
++      while (j < m && fabsf(w[j]) == fabsf(w[i]))
++         j++;
++      const double rank = 0.5 * (i + 1 + j);
++      for (unsigned k = i; k < j; k++)
++         if (w[k] > 0)
++            wplus += rank;
++      i = j;
++   }
 +   const double mean = m * (m + 1) / 4.0;
 +   const double sd = sqrt(m * (m + 1) * (2.0 * m + 1) / 24.0);
-+   return (wplus - mean) / sd > VIGIE_Z;
++   return (wplus - mean) / sd;
++}
++
++static unsigned
++vigie_bit(uint32_t m)
++{
++   for (unsigned i = 0; i < 5; i++)
++      if (m & (1u << i))
++         return i;
++   return 0;
++}
++
++/* ---- controller --------------------------------------------------------------------------------- */
++/* Whether quad q of the running test measures the flicker: none before det_from (set once the cost
++ * looks within the budget), then a share duty256 / 256 of them, spread evenly (quad k = q - det_from when
++ * floor((k + 1) d) > floor(k d)). */
++static bool
++vigie_det_quad(const struct radv_xclipse_vigie *g, unsigned q)
++{
++   if (q < g->det_from)
++      return false;
++   const unsigned k = q - g->det_from;
++   return ((k + 1) * g->duty256) / 256 > (k * g->duty256) / 256;
++}
++
++/* What a remedy may cost, in ms a frame: the budget share of the frame time without it, measured
++ * during the test (the moving mean before), never below VIGIE_MIN_B. */
++static float
++vigie_budget_ms(const struct radv_xclipse_vigie *g)
++{
++   const float off = vigie_median(g->coff, g->nd);
++   const float t = isfinite(off) ? off : g->t_frame;
++   return MAX2(g->budget / 1000.0f * t, VIGIE_MIN_B);
 +}
 +
 +static void
@@ -1514,88 +1776,226 @@ index 0000000..2ed5c33
 +   g->test = mask & ~g->base;
 +   g->t0 = p_atomic_read(&g->present_count);
 +   g->nd = 0;
++   g->nf = 0;
++   g->det_from = UINT32_MAX;
++   g->eff = false;
++   g->zeff = 0.0f;
++   /* the detector runs on a share of the quads, so that it takes about VIGIE_TEST_DUTY of the frame time */
++   const float duty = g->t_det > 0.0f && g->t_frame > 0.0f ? VIGIE_TEST_DUTY * g->t_frame / g->t_det : 1.0f;
++   g->duty256 = (uint32_t)lroundf(256.0f * CLAMP(duty, VIGIE_DUTY_MIN, 1.0f));
 +   memset(g->na, 0, sizeof(g->na));
 +   memset(g->nb, 0, sizeof(g->nb));
 +   memset(g->qa, 0, sizeof(g->qa));
 +   memset(g->qb, 0, sizeof(g->qb));
++   g->ewin_n = g->ewin_i = 0;
++   g->ewin_sum = 0;
++   g->quiet = false;
 +}
 +
-+/* The next individual remedy to test from step s on (1-based), or 0 when none is left. */
++static void
++vigie_stop(struct radv_xclipse_vigie *g, uint64_t now, uint64_t wait_s)
++{
++   g->test = 0;
++   g->step = 0;
++   g->confirming = false;
++   g->next_try_ns = now + wait_s * 1000000000ull;
++   g->ewin_n = g->ewin_i = 0;
++   g->ewin_sum = 0;
++   g->quiet = false;
++}
++
++/* The next remedy to test alone from step s on (1-based), or 0 when none is left. */
 +static unsigned
 +vigie_next_step(const struct radv_xclipse_vigie *g, unsigned s)
 +{
 +   for (; s <= VIGIE_NORDER; s++)
-+      if (!(g->base & vigie_order[s - 1]))
++      if (!((g->base | g->costly) & vigie_order[s - 1]))
 +         return s;
 +   return 0;
 +}
 +
++/* Starts the next test of the search, or ends the search. */
 +static void
-+vigie_conclude(struct radv_xclipse_vigie *g, bool effective, uint64_t now)
++vigie_next(struct radv_xclipse_vigie *g, uint64_t now)
 +{
 +   char names[32];
 +
-+   if (g->step == 0) {
-+      if (!effective) {
-+         vigie_log("no remedy changes the flicker measured (%u quads): the cause is outside the driver "
-+                   "(game, emulator, shader translation); next try in %u s",
-+                   g->nd, g->backoff_s);
-+         g->test = 0;
-+         g->next_try_ns = now + (uint64_t)g->backoff_s * 1000000000ull;
-+         g->backoff_s = MIN2(g->backoff_s * 2, 960u);
-+         g->maxq = MIN2(g->maxq * 2, (unsigned)RADV_XCLIPSE_VIGIE_QUADS);
++   g->confirming = false;
++   if (g->step < VIGIE_UNION) {
++      const unsigned s = vigie_next_step(g, g->step + 1);
++      if (s) {
++         g->step = s;
++         vigie_start(g, vigie_order[s - 1]);
 +         return;
 +      }
-+      g->all_helped = true;
-+      g->confirming = false;
-+      g->step = vigie_next_step(g, 1);
-+      vigie_log("the remedies together lower the flicker (%u quads); trying each alone", g->nd);
-+   } else if (effective && !g->confirming) {
-+      g->confirming = true;
-+      vigie_remedy_names(vigie_order[g->step - 1], names, sizeof(names));
-+      vigie_log("%s alone lowers the flicker (%u quads); confirming", names, g->nd);
-+   } else if (effective) {
-+      g->base |= vigie_order[g->step - 1];
-+      vigie_remedy_names(g->base, names, sizeof(names));
-+      vigie_log("remedy found, kept until the game closes: %s. To apply it from launch: "
-+                "adb shell setprop debug.radv_xclipse_vigie_fix %s",
-+                names, names);
-+      g->test = 0;
-+      g->step = 0;
-+      g->confirming = false;
-+      g->next_try_ns = now + 600ull * 1000000000ull;
++      /* no remedy alone was enough: the cheap ones that each leaned the right way, together, once */
++      uint32_t u = 0;
++      for (unsigned i = 0; i < 5; i++)
++         if ((g->tried & ~g->costly & ~g->base & (1u << i)) && g->zf[i] > 1.0f)
++            u |= 1u << i;
++      if (util_bitcount(u) >= 2) {
++         vigie_remedy_names(u, names, sizeof(names));
++         vigie_log("no remedy alone is enough; trying %s together", names);
++         g->step = VIGIE_UNION;
++         vigie_start(g, u);
++         return;
++      }
++   }
++   /* After VIGIE_MAX_FAILS searches without a find, a new one starts only when the flicker is clearly
++    * stronger than in the last one: another search on the same flicker would very likely end the same way,
++    * and each costs the tests. */
++   g->fails = MIN2(g->fails + 1, 255u);
++   g->fail_mean = g->search_mean;
++   if (g->fails >= VIGIE_MAX_FAILS)
++      vigie_log("no remedy lowers the flicker within the budget: the cause is outside the driver (game, emulator, "
++                "shader translation); next try in %u s, or as soon as the flicker goes above %.3f a frame",
++                VIGIE_GIVEUP_S, VIGIE_REARM * g->fail_mean);
++   else
++      vigie_log("no remedy lowers the flicker within the budget: the cause is outside the driver (game, emulator, "
++                "shader translation); next try in %u s",
++                g->backoff_s);
++   vigie_stop(g, now, g->fails >= VIGIE_MAX_FAILS ? VIGIE_GIVEUP_S : g->backoff_s);
++   g->backoff_s = MIN2(g->backoff_s * 2, 960u);
++}
++
++static void
++vigie_found(struct radv_xclipse_vigie *g, float cost, uint64_t now)
++{
++   char names[32];
++   g->base |= g->test;
++   vigie_remedy_names(g->base, names, sizeof(names));
++   vigie_log("remedy found, kept until the game closes: %s (%.2f ms a frame). To apply it from launch: "
++             "adb shell setprop debug.radv_xclipse_vigie_fix %s",
++             names, cost, names);
++   g->fails = 0;
++   vigie_stop(g, now, 600);
++}
++
++/* Decisions after quad nd - 1 is closed. The cost is judged at every quad: a remedy clearly above the
++ * budget is stopped at once, one clearly below it may be kept as soon as its effect on the flicker is
++ * shown. The flicker is judged every VIGIE_LOOK quads that measured it (nf), against a group-sequential
++ * boundary; once crossed, the effect is established for the rest of the test. */
++static void
++vigie_judge(struct radv_xclipse_vigie *g, uint64_t now)
++{
++   const unsigned n = g->nd;
++   const float B = vigie_budget_ms(g);
++   const float cost = vigie_median(g->c, n);
++   const bool alone = g->step != VIGIE_UNION;
++   const unsigned bit = vigie_bit(g->test);
++   char names[32];
++   vigie_remedy_names(g->test, names, sizeof(names));
++
++   unsigned mc, mf;
++   const double zc = vigie_z(g->c, n, B, &mc);
++   /* clearly above the budget: one quad far above it, two well above it, or the signed-rank test */
++   bool over = n >= 2;
++   for (unsigned i = 0; i < n && over; i++)
++      over = isfinite(g->c[i]) && g->c[i] > VIGIE_OVER2 * B;
++   over |= n == 1 && isfinite(g->c[0]) && g->c[0] > VIGIE_OVER1 * B;
++   if (over || (mc >= 6 && zc > VIGIE_ZC)) {
++      const double zf = vigie_z(g->d, n, 0.0f, &mf);
++      const bool helps = g->eff || (mf >= 6 && zf > VIGIE_Z1);
++      if (alone) {
++         g->costly |= g->test;
++         g->tried |= g->test;
++         g->zf[bit] = zf;
++      }
++      vigie_log("%s costs %.2f ms a frame, above the budget of %.2f ms: stopped%s%s", names, cost, B,
++                alone ? ", not tried again" : "", helps ? ", although it lowers the flicker" : "");
++      if (helps) {
++         char all[32];
++         vigie_remedy_names(g->base | g->test, all, sizeof(all));
++         vigie_log("to apply it anyway from launch: adb shell setprop debug.radv_xclipse_vigie_fix %s", all);
++      }
++      vigie_next(g, now);
 +      return;
-+   } else {
-+      g->confirming = false;
-+      g->step = vigie_next_step(g, g->step + 1);
 +   }
 +
-+   if (g->step == 0) {
-+      /* each alone was not enough: keep them all */
-+      g->base |= RADV_XCLIPSE_VIGIE_ALL;
-+      vigie_remedy_names(g->base, names, sizeof(names));
-+      vigie_log("no single remedy is enough, all kept: %s. To apply them from launch: "
-+                "adb shell setprop debug.radv_xclipse_vigie_fix %s",
-+                names, names);
-+      g->test = 0;
-+      g->next_try_ns = now + 600ull * 1000000000ull;
++   const unsigned nf = g->nf;
++   const bool last = nf >= g->maxq || n >= RADV_XCLIPSE_VIGIE_QUADS;
++   const double z = g->confirming ? VIGIE_Z2 : VIGIE_Z1;
++   double zf = g->zeff;
++   if (!g->eff && (last || (vigie_det_quad(g, n - 1) && nf % VIGIE_LOOK == 0))) {
++      zf = vigie_z(g->d, n, 0.0f, &mf);
++      if (alone) {
++         g->tried |= g->test;
++         g->zf[bit] = zf;
++      }
++      if (mf >= 6 && zf > z) {
++         g->eff = true;
++         g->zeff = zf;
++      } else {
++         /* futility: even if the flicker kept falling as it has so far, the test would very likely not
++          * reach z at maxq (conditional power under the current trend below 10 %):
++          * z_t < sqrt(t) (z - 1.28 sqrt(1 - t)), t the share of the quads done */
++         const double t = MIN2((double)nf / g->maxq, 1.0);
++         if (last || (nf >= VIGIE_FUT_MIN && zf < sqrt(t) * (z - VIGIE_FUT_Z * sqrt(1.0 - t)))) {
++            vigie_log("%s: no clear effect on the flicker (z %.1f over %u quads, %.2f ms a frame)", names, zf, nf,
++                      cost);
++            vigie_next(g, now);
++         }
++         return;
++      }
++   }
++   if (!g->eff)
++      return;
++
++   /* the effect is shown: kept when the cost is clearly below the budget (in the confirmation, which
++    * repeats the first test for the flicker, an estimate within the budget is enough: the first test
++    * showed it), or within it at the end */
++   const bool cheap = mc >= 6 && zc < -VIGIE_ZC;
++   if (!(cheap || ((g->confirming || last) && cost <= B))) {
++      if (last) {
++         vigie_log("%s lowers the flicker but costs %.2f ms a frame, not clearly within the budget of %.2f ms",
++                   names, cost, B);
++         vigie_next(g, now);
++      }
 +      return;
 +   }
-+   vigie_start(g, vigie_order[g->step - 1]);
++   if (g->confirming) {
++      vigie_found(g, cost, now);
++      return;
++   }
++   vigie_log("%s lowers the flicker (z %.1f over %u quads) for %.2f ms a frame (budget %.2f ms); confirming", names,
++             zf, nf, cost, B);
++   vigie_start(g, g->test);
++   g->confirming = true;
++   g->det_from = 0; /* the cost is known to be within the budget: the detector runs at once */
 +}
 +
 +/* Energy e of the frame presented as present p. */
 +static void
 +vigie_feed(struct radv_xclipse_vigie *g, uint32_t p, float e, uint64_t now)
 +{
++   const float old = g->ewin_n == RADV_XCLIPSE_VIGIE_WIN ? g->ewin[g->ewin_i] : 0.0f;
 +   g->ewin[g->ewin_i] = e;
 +   g->ewin_i = (g->ewin_i + 1) % RADV_XCLIPSE_VIGIE_WIN;
 +   g->ewin_n = MIN2(g->ewin_n + 1, (unsigned)RADV_XCLIPSE_VIGIE_WIN);
++   g->ewin_sum += e - old;
++   if (!g->ewin_i) { /* the running sum starts again from the values once a round: no drift */
++      g->ewin_sum = 0;
++      for (unsigned i = 0; i < g->ewin_n; i++)
++         g->ewin_sum += g->ewin[i];
++   }
++   /* lighter watch while the window and its last VIGIE_RECENT values are both far below the trigger: the
++    * first frames of a new flicker bring the full watch back before the window mean could trigger */
++   /* the newer half is always made of values measured since the window started again */
++   STATIC_ASSERT(VIGIE_MIN_FRAMES >= RADV_XCLIPSE_VIGIE_WIN / 2 && VIGIE_RECENT <= RADV_XCLIPSE_VIGIE_WIN / 2);
++   float recent = 0, half = 0;
++   for (unsigned i = 1; i <= RADV_XCLIPSE_VIGIE_WIN / 2; i++) {
++      half += g->ewin[(g->ewin_i + RADV_XCLIPSE_VIGIE_WIN - i) % RADV_XCLIPSE_VIGIE_WIN];
++      if (i == VIGIE_RECENT)
++         recent = half;
++   }
++   g->ewin_half = half;
++   g->quiet = g->ewin_n == RADV_XCLIPSE_VIGIE_WIN && g->ewin_sum < 0.5f * VIGIE_TRIGGER * g->ewin_n &&
++              recent < 0.5f * VIGIE_TRIGGER * VIGIE_RECENT;
 +
 +   if (g->test) {
 +      const uint32_t rel = p - g->t0;
 +      const uint8_t a = g->arm[p % RADV_XCLIPSE_VIGIE_ARMS];
-+      const unsigned q = rel / (4 * VIGIE_BLOCK);
++      const unsigned q = rel / VIGIE_QUAD;
 +      if ((int32_t)rel >= 0 && (a & 4) && !(a & 2) && q >= g->nd && q < RADV_XCLIPSE_VIGIE_QUADS) {
 +         if (a & 1) {
 +            g->qb[q] += e;
@@ -1608,39 +2008,87 @@ index 0000000..2ed5c33
 +      return;
 +   }
 +
-+   if (g->mode != RADV_XCLIPSE_VIGIE_AUTO || g->ewin_n < RADV_XCLIPSE_VIGIE_WIN || now < g->next_try_ns)
++   if (g->mode != RADV_XCLIPSE_VIGIE_AUTO || g->ewin_n < VIGIE_MIN_FRAMES ||
++       !(RADV_XCLIPSE_VIGIE_ALL & ~g->base & ~g->costly))
 +      return;
-+   float mean = 0;
-+   for (unsigned i = 0; i < RADV_XCLIPSE_VIGIE_WIN; i++)
-+      mean += g->ewin[i];
-+   mean /= RADV_XCLIPSE_VIGIE_WIN;
-+   if (mean > VIGIE_TRIGGER && (RADV_XCLIPSE_VIGIE_ALL & ~g->base)) {
-+      vigie_log("flicker measured: %.3f a frame over the last 2 s; testing the remedies together", mean);
++   /* the mean of the whole window, or of its newer half: a flicker that starts reaches the trigger in half
++    * the frames, while the newer half is still a mean of 60 frames for the noise */
++   const float mean = MAX2(g->ewin_sum / g->ewin_n, g->ewin_half / (RADV_XCLIPSE_VIGIE_WIN / 2));
++   /* once the searches gave up, a flicker clearly stronger than the last one searched starts one at once */
++   const bool rearm = g->fails >= VIGIE_MAX_FAILS && mean > VIGIE_REARM * g->fail_mean;
++   if (mean > VIGIE_TRIGGER && (now >= g->next_try_ns || rearm)) {
++      g->search_mean = mean;
++      vigie_log("flicker measured: %.3f a frame over the last %u measured frames; testing the remedies one by one",
++                mean, g->ewin_n);
 +      g->step = 0;
-+      g->confirming = false;
-+      vigie_start(g, RADV_XCLIPSE_VIGIE_ALL);
++      g->tried = 0;
++      memset(g->zf, 0, sizeof(g->zf));
++      vigie_next(g, now);
 +   }
 +}
 +
-+/* Closes the quads whose presents are all past, and looks at the test every VIGIE_LOOK quads. */
++/* Closes the quads whose presents are all past: flicker difference and cost of each. */
 +static void
 +vigie_close_quads(struct radv_xclipse_vigie *g, uint32_t present, uint64_t now)
 +{
-+   while (g->test && g->nd < g->maxq) {
-+      const uint32_t end = g->t0 + (g->nd + 1) * 4 * VIGIE_BLOCK + VIGIE_LAG;
++   while (g->test && g->nd < RADV_XCLIPSE_VIGIE_QUADS) {
++      const uint32_t end = g->t0 + (g->nd + 1) * VIGIE_QUAD + VIGIE_LAG;
 +      if ((int32_t)(present - end) < 0)
 +         return;
 +      const unsigned q = g->nd;
-+      g->d[q] = (g->na[q] && g->nb[q]) ? 12.0f * (g->qa[q] / g->na[q] - g->qb[q] / g->nb[q]) : 0.0f;
-+      g->nd++;
-+      if (g->nd % VIGIE_LOOK == 0) {
-+         if (vigie_effective(g->d, g->nd)) {
-+            vigie_conclude(g, true, now);
++      const bool det = vigie_det_quad(g, q);
++      g->d[q] = (det && g->na[q] && g->nb[q]) ? 12.0f * (g->qa[q] / g->na[q] - g->qb[q] / g->nb[q]) : NAN;
++      g->nf += det;
++
++      /* cost: the time before each present of the quad (blocks A B B A), without the first presents
++       * after a switch, whose frames were still partly in flight with the other arm */
++      float on[VIGIE_QUAD], off[VIGIE_QUAD];
++      unsigned non = 0, noff = 0;
++      for (unsigned r = 0; r < VIGIE_QUAD; r++) {
++         if (r % VIGIE_BLOCK < VIGIE_CLAG)
 +            continue;
-+         }
-+         if (g->nd >= g->maxq)
-+            vigie_conclude(g, false, now);
++         const float t = g->dt[(g->t0 + q * VIGIE_QUAD + r) % RADV_XCLIPSE_VIGIE_ARMS];
++         if (!(t > 0.0f))
++            continue;
++         if (r / VIGIE_BLOCK == 1 || r / VIGIE_BLOCK == 2)
++            on[non++] = t;
++         else
++            off[noff++] = t;
 +      }
++      const float mon = vigie_median(on, non), moff = vigie_median(off, noff);
++      g->c[q] = (non >= 3 && noff >= 3) ? mon - moff : NAN;
++      g->coff[q] = noff >= 3 ? moff : NAN;
++      g->nd++;
++      /* the detector starts once the cost looks within the budget (or after VIGIE_PROBE_MAX quads), on the
++       * first quad that has not begun: the present is half-way through quad nd */
++      if (g->det_from == UINT32_MAX && g->nd >= VIGIE_PROBE &&
++          (g->nd >= VIGIE_PROBE_MAX || !(vigie_median(g->c, g->nd) > VIGIE_PROBE_OK * vigie_budget_ms(g))))
++         g->det_from = g->nd + 1;
++      vigie_judge(g, now);
++   }
++}
++
++/* GPU time of the detector runs finished since the last look. */
++static void
++vigie_read_times(struct radv_xclipse_vigie *g, const struct radv_physical_device *pdev)
++{
++   const uint32_t khz = pdev->info.clock_crystal_freq;
++   if (!khz)
++      return;
++   for (unsigned i = 0; i < RADV_XCLIPSE_VIGIE_RING; i++) {
++      uint64_t *ts = (uint64_t *)((char *)g->host_map + RADV_XCLIPSE_VIGIE_TS_OFF + i * 16);
++      /* the end read twice around the start: a run that began writing in between is skipped */
++      const uint64_t t1 = p_atomic_read(&ts[1]);
++      const uint64_t t0 = p_atomic_read(&ts[0]);
++      const uint64_t t1b = p_atomic_read(&ts[1]);
++      if (t1 != t1b || t1 <= t0 || t1 == g->ts_seen[i])
++         continue;
++      g->ts_seen[i] = t1;
++      const float ms = (float)(t1 - t0) / (float)khz;
++      if (ms >= 100.0f)
++         continue;
++      g->t_det = g->t_det > 0.0f ? g->t_det + (ms - g->t_det) / 8.0f : ms;
++      g->log_runs++;
 +   }
 +}
 +
@@ -1657,19 +2105,47 @@ index 0000000..2ed5c33
 +
 +   mtx_lock(&g->mtx);
 +
-+   /* tiles of the frames the GPU has finished: never waits, gives a slot up after a few presents */
++   /* time before the present just made (present - 1) */
++   if (g->last_present_ns) {
++      const float ms = (float)((now - g->last_present_ns) / 1e6);
++      g->dt[(present - 1) % RADV_XCLIPSE_VIGIE_ARMS] = ms;
++      if (ms < 200.0f)
++         g->t_frame = g->t_frame > 0.0f ? g->t_frame + (ms - g->t_frame) / 32.0f : ms;
++   }
++   g->last_present_ns = now;
++   g->log_presents++;
++
 +   if (g->have_res) {
-+      const uint32_t tw = DIV_ROUND_UP(g->res.w, 8), th = DIV_ROUND_UP(g->res.h, 8);
++      vigie_read_times(g, radv_device_physical(device));
++
++      /* repeated frames do not give a measure: the burst gets longer when few runs bring a new frame */
++      const uint32_t runs = p_atomic_read(&g->runs);
 +      const uint32_t serial = p_atomic_read(&g->host_map[4]);
++      if (runs - g->rho_runs >= 64) {
++         const int32_t fresh = MAX2((int32_t)(serial - g->rho_serial), 0);
++         const float rho = MIN2((float)fresh / (float)(runs - g->rho_runs), 1.0f);
++         const uint32_t burst =
++            rho > 0.0f ? CLAMP((uint32_t)ceilf(4.0f / rho), VIGIE_BURST_MIN, VIGIE_BURST_MAX) : VIGIE_BURST_MAX;
++         p_atomic_set(&g->burst, burst);
++         g->rho_runs = runs;
++         g->rho_serial = serial;
++      }
++
++      /* tiles of the frames the GPU has finished: never waits, gives a slot up after a few new frames */
++      const uint32_t tw = DIV_ROUND_UP(g->res.w, 8), th = DIV_ROUND_UP(g->res.h, 8);
 +      while (g->last_serial != serial) {
 +         const uint32_t s = g->last_serial + 1;
 +         const uint32_t *slot = g->host_map + (RADV_XCLIPSE_VIGIE_CTL_BYTES +
 +                                               (s & (RADV_XCLIPSE_VIGIE_RING - 1)) * g->res.slot_bytes) / 4;
-+         const bool late = serial - s > 4;
-+         if (slot[0] != s || slot[2] != g->groups) {
-+            if (!late)
++         const uint32_t s0 = p_atomic_read(&slot[0]), s2 = p_atomic_read(&slot[2]);
++         if (s0 == s && s2 == UINT32_MAX) {
++            g->last_serial = s; /* fewer than three frames kept: no measure for it */
++            continue;
++         }
++         if (s0 != s || s2 != g->groups) {
++            if (serial - s <= 4)
 +               break;
-+            g->last_serial = s; /* no tiles for it (fewer than three frames kept, or lost) */
++            g->last_serial = s; /* lost */
 +            continue;
 +         }
 +         uint32_t copy[4 + 3 * (RADV_XCLIPSE_VIGIE_MAX_DIM / 8) * (RADV_XCLIPSE_VIGIE_MAX_DIM / 8)];
@@ -1687,6 +2163,23 @@ index 0000000..2ed5c33
 +   if (g->test)
 +      vigie_close_quads(g, present, now);
 +
++   /* how often the detector runs: during a test on every present of the quads that measure the flicker (and on
++    * the present after one, which gives the measure of its last frame), else in bursts at VIGIE_DUTY */
++   const uint32_t burst = p_atomic_read(&g->burst);
++   uint32_t period;
++   if (g->test) {
++      const uint32_t rel = present - g->t0, q = rel / VIGIE_QUAD;
++      period = vigie_det_quad(g, q) || (rel % VIGIE_QUAD == 0 && q && vigie_det_quad(g, q - 1));
++   } else if (g->t_det > 0.0f && g->t_frame > 0.0f) {
++      /* nothing to search (the flicker far below the trigger, or the searches gave up): a lighter watch */
++      const bool quiet = g->quiet || g->fails >= VIGIE_MAX_FAILS;
++      const float duty = quiet ? VIGIE_QUIET * VIGIE_DUTY : VIGIE_DUTY;
++      period = CLAMP((uint32_t)ceilf(burst * g->t_det / (duty * g->t_frame)), 2 * burst,
++                     quiet ? (uint32_t)(VIGIE_PERIOD_MAX / VIGIE_QUIET) : VIGIE_PERIOD_MAX);
++   } else
++      period = MAX2(VIGIE_PERIOD0, 2 * burst);
++   p_atomic_set(&g->period, period);
++
 +   /* arm of the frame recorded next (it will be present number "present") */
 +   uint32_t remedy = g->base;
 +   uint8_t arm = 0;
@@ -1701,14 +2194,23 @@ index 0000000..2ed5c33
 +   p_atomic_set(&g->remedy, remedy);
 +
 +   if (now >= g->log_next_ns) {
-+      if (g->log_next_ns && g->log_frames) {
-+         char names[32];
++      if (g->log_next_ns && g->log_presents) {
++         char names[32], costly[32], testing[64] = "";
 +         vigie_remedy_names(g->base, names, sizeof(names));
-+         vigie_log("flicker energy %.3f a frame over %u frames, %u events; remedies kept: %s%s",
-+                   g->log_sum / g->log_frames, g->log_frames, g->log_events, names, g->test ? "; testing" : "");
++         vigie_remedy_names(g->costly, costly, sizeof(costly));
++         if (g->test) {
++            char t[32];
++            vigie_remedy_names(g->test, t, sizeof(t));
++            snprintf(testing, sizeof(testing), "; testing %s, quad %u (%u measured)%s", t, g->nd, g->nf,
++                     g->confirming ? " (confirming)" : "");
++         }
++         vigie_log("flicker energy %.3f a frame, %u events, over %u measured frames of %u presents; detector "
++                   "%.2f ms a run, %.2f ms a frame on average; frame %.1f ms; remedies kept: %s, too costly: %s%s",
++                   g->log_frames ? g->log_sum / g->log_frames : 0.0, g->log_events, g->log_frames, g->log_presents,
++                   g->t_det, g->t_det * g->log_runs / g->log_presents, g->t_frame, names, costly, testing);
 +      }
 +      g->log_sum = 0;
-+      g->log_frames = g->log_events = 0;
++      g->log_frames = g->log_events = g->log_runs = g->log_presents = 0;
 +      g->log_next_ns = now + 10ull * 1000000000ull;
 +   }
 +
@@ -1716,10 +2218,10 @@ index 0000000..2ed5c33
 +}
 diff --git a/src/amd/vulkan/radv_xclipse_vigie.h b/src/amd/vulkan/radv_xclipse_vigie.h
 new file mode 100644
-index 0000000..0ad57f0
+index 0000000..ea2f641
 --- /dev/null
 +++ b/src/amd/vulkan/radv_xclipse_vigie.h
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,210 @@
 +/*
 + * Copyright © 2026 Nova contributors
 + * SPDX-License-Identifier: MIT
@@ -1747,20 +2249,40 @@ index 0000000..0ad57f0
 + * far it leaves both neighbours' ranges. The host reads the tiles back a few frames later (never
 + * waits) and turns them into one flicker energy per frame.
 + *
-+ * Controller (radv_xclipse_vigie.c): when the 2 s moving mean of the energy goes above 0.10, the
-+ * driver tries remedies that do not change a correct rendering (full barriers, synchronisation at
-+ * pass boundaries, cache flushes at command buffer boundaries, no fast clears, no primitive
-+ * binning). Periods with and without the remedy alternate (blocks of 8 presents, order A B B A,
-+ * the first 2 presents of a block dropped); a one-sided signed-rank test looks every 10 quads, up
-+ * to 120. All remedies together first; if they help, each alone by rising cost, and one is kept
-+ * only when a second test confirms it. The result is written to the log, with the property line
-+ * that applies it from launch. Simulated on measured energies (tools/gpu-algos/vigiesim2.py): the
-+ * right answer 90 to 100 % of the time for a glitch every 30 frames, in about 3 to 4 minutes.
++ * Cost. Outside tests the detector does not run on every present: it runs in bursts of a few
++ * consecutive presents (three are needed for one measure), one burst every P presents. Two GPU
++ * timestamps around it give its time t; P is chosen so that burst * t / P stays near 1 % of the
++ * frame time (P = 16 until t is known, 8 to 64), and near 0.5 % (up to 128) while there is nothing
++ * to search: the energy of the window and of its last 30 measures far below the trigger, or the
++ * searches gave up. During a test it runs on whole quads, on a share of them that keeps it near 4 %
++ * of the frame time (at least a quarter of the quads), and not on the first 2 quads, which measure
++ * the remedy's cost first. That cost is the frame interval with and without the remedy (medians per
++ * quad); a remedy is kept only when its cost stays within a budget (3 % of the frame time, at least
++ * 0.5 ms, debug.radv_xclipse_vigie_budget in thousandths). One quad above 6 budgets, or two above
++ * 3, stop it at once.
++ *
++ * Controller (radv_xclipse_vigie.c): when the mean energy of the last 120 measured frames, or of
++ * the last 60, goes above 0.10, the driver tries remedies that do not change a correct rendering
++ * (synchronisation at barriers and at pass boundaries, cache flushes at command buffer boundaries,
++ * no fast clears, no primitive binning), each alone. Periods with and without the remedy alternate
++ * (blocks of 8 presents, order A B B A, the first 2 presents of a block dropped). The flicker test
++ * is a one-sided signed-rank test with group-sequential (Pocock) boundaries, one look every 5
++ * measuring quads, up to 120 quads: 2.098 for the first test of a remedy (10 % over the 24 looks),
++ * 2.699 for its confirmation (2.5 %), so that a remedy without effect is kept with a probability
++ * below 0.25 %. A test stops early for futility, when even its current trend would very likely not
++ * reach the boundary (conditional power below 10 %). Once the flicker boundary is crossed the cost
++ * decides: clearly below the budget (signed-rank z < -2) ends the first test, a median within the
++ * budget is enough for the confirmation. When no single remedy is enough, the cheap ones that each
++ * helped a little are tried together, once. After 3 searches without a find, the next one waits an
++ * hour, unless the flicker doubles. The result is written to the log, with the property line that
++ * applies it from launch.
 + *
 + * debug.radv_xclipse_vigie (RADV_XCLIPSE_VIGIE): off (default), log (measure only, a line every
 + *    10 s), auto (measure and search a remedy).
 + * debug.radv_xclipse_vigie_fix (RADV_XCLIPSE_VIGIE_FIX): remedies applied from launch, for
 + *    example "r4,r5".
++ * debug.radv_xclipse_vigie_budget (RADV_XCLIPSE_VIGIE_BUDGET): the cost a remedy may have, in
++ *    thousandths of the frame time (30 by default).
 + */
 +
 +#define RADV_XCLIPSE_VIGIE_DUP       0.002f /* largest luma change below which a present repeats the last image */
@@ -1770,7 +2292,9 @@ index 0000000..0ad57f0
 +#define RADV_XCLIPSE_VIGIE_M0        10.0f  /* event weight: min(1, (dark + C_POS * bright mass) / M0) */
 +#define RADV_XCLIPSE_VIGIE_C_POS     0.25f
 +#define RADV_XCLIPSE_VIGIE_RING      8      /* tile slots */
-+#define RADV_XCLIPSE_VIGIE_CTL_BYTES 128
++#define RADV_XCLIPSE_VIGIE_CTL_BYTES 256
++#define RADV_XCLIPSE_VIGIE_TS_OFF    128    /* 8 x (start, end) GPU timestamps of the detector */
++#define RADV_XCLIPSE_VIGIE_RESET_BIT 0x80000000u /* present word: the history starts again */
 +#define RADV_XCLIPSE_VIGIE_MAX_DIM   512    /* low-resolution size limit (4096 presented pixels) */
 +#define RADV_XCLIPSE_VIGIE_MIN_DIM   16
 +
@@ -1781,8 +2305,8 @@ index 0000000..0ad57f0
 +};
 +
 +enum radv_xclipse_vigie_remedy {
-+   RADV_XCLIPSE_VIGIE_R1 = 1u << 0, /* every barrier of the application becomes a full one */
-+   RADV_XCLIPSE_VIGIE_R2 = 1u << 1, /* full barrier at the start and end of each rendering and before each dispatch */
++   RADV_XCLIPSE_VIGIE_R1 = 1u << 0, /* every barrier of the application waits for every stage */
++   RADV_XCLIPSE_VIGIE_R2 = 1u << 1, /* the same at the start and end of each rendering and before each dispatch */
 +   RADV_XCLIPSE_VIGIE_R3 = 1u << 2, /* caches written back and invalidated at each command buffer's start and end */
 +   RADV_XCLIPSE_VIGIE_R4 = 1u << 3, /* no fast clears */
 +   RADV_XCLIPSE_VIGIE_R5 = 1u << 4, /* no primitive binning */
@@ -1803,7 +2327,7 @@ index 0000000..0ad57f0
 +
 +#define RADV_XCLIPSE_VIGIE_WIN    120  /* moving mean of the energy, in frames */
 +#define RADV_XCLIPSE_VIGIE_ARMS   1024 /* arm of each recent present (ring) */
-+#define RADV_XCLIPSE_VIGIE_QUADS  240
++#define RADV_XCLIPSE_VIGIE_QUADS  512
 +#define RADV_XCLIPSE_VIGIE_ZOMBIE 8
 +
 +struct radv_xclipse_vigie {
@@ -1811,6 +2335,10 @@ index 0000000..0ad57f0
 +   uint8_t mode;
 +   uint32_t remedy;        /* read without the lock by the command buffer code */
 +   uint32_t present_count; /* presents so far; the present a recorded frame will get */
++   uint32_t period;        /* the detector runs on presents p with p % period < burst (1: every one, 0: none) */
++   uint32_t burst;
++   uint32_t det_last;      /* present of the last detector run */
++   uint32_t runs;          /* detector runs recorded */
 +
 +   /* resources */
 +   struct radv_xclipse_vigie_res res;
@@ -1823,26 +2351,50 @@ index 0000000..0ad57f0
 +   /* readback */
 +   uint32_t last_serial;
 +   float ewin[RADV_XCLIPSE_VIGIE_WIN];
++   float ewin_sum;      /* sum of the window */
++   float ewin_half;     /* ... of its newer half */
++   bool quiet;          /* lighter watch: nothing to search */
 +   unsigned ewin_n, ewin_i;
 +   double log_sum;
-+   unsigned log_frames, log_events;
++   unsigned log_frames, log_events, log_runs, log_presents;
 +   uint64_t log_next_ns;
++
++   /* cost */
++   uint64_t ts_seen[RADV_XCLIPSE_VIGIE_RING];
++   float t_det;           /* GPU ms of one detector run (moving mean), 0: unknown */
++   float t_frame;         /* ms between presents (moving mean) */
++   uint64_t last_present_ns;
++   uint32_t rho_runs, rho_serial; /* runs and new frames at the last duplicate estimate */
++   float dt[RADV_XCLIPSE_VIGIE_ARMS]; /* ms before each recent present */
++   uint32_t budget;       /* thousandths of the frame time */
 +
 +   /* controller */
 +   uint32_t base;     /* remedies always on (debug.radv_xclipse_vigie_fix, or found) */
++   uint32_t costly;   /* remedies measured above the budget: not tried again */
 +   uint32_t test;     /* remedies of the running test, 0: none */
-+   uint8_t step;      /* 0: all together, 1..5: each alone, in cost order */
++   uint8_t step;      /* 1..5: each alone, in cost order; 6: the cheap ones together */
 +   bool confirming;
-+   bool all_helped;
 +   uint32_t t0;       /* first present of the test */
 +   uint8_t arm[RADV_XCLIPSE_VIGIE_ARMS]; /* bit 0: remedy on, bit 1: dropped, bit 2: inside the test */
 +   float qa[RADV_XCLIPSE_VIGIE_QUADS], qb[RADV_XCLIPSE_VIGIE_QUADS];
 +   uint16_t na[RADV_XCLIPSE_VIGIE_QUADS], nb[RADV_XCLIPSE_VIGIE_QUADS];
-+   float d[RADV_XCLIPSE_VIGIE_QUADS];
++   float d[RADV_XCLIPSE_VIGIE_QUADS]; /* flicker: off - on */
++   float c[RADV_XCLIPSE_VIGIE_QUADS]; /* cost: ms on - ms off */
++   float coff[RADV_XCLIPSE_VIGIE_QUADS]; /* ms off */
 +   unsigned nd;       /* quads finalised */
-+   unsigned maxq;     /* quads before "no effect" */
++   unsigned nf;       /* of them, quads that measured the flicker */
++   unsigned maxq;     /* quads measuring the flicker before "no effect" */
++   uint32_t duty256;  /* share of the quads of the test that measure the flicker, in 1/256 */
++   uint32_t det_from; /* first quad of the test that may measure the flicker, UINT32_MAX: not yet */
++   bool eff;          /* the remedy's effect on the flicker is shown (this test) */
++   float zeff;        /* the z that showed it */
++   float zf[5];       /* flicker z of each remedy alone, last search */
++   uint32_t tried;    /* remedies tried alone in this search */
 +   uint64_t next_try_ns;
 +   uint32_t backoff_s;
++   uint32_t fails;      /* searches in a row without a find */
++   float search_mean;   /* energy mean that started the running search */
++   float fail_mean;     /* ... the last one that found nothing */
 +};
 +
 +void radv_xclipse_vigie_init(struct radv_device *device);
@@ -1852,17 +2404,32 @@ index 0000000..0ad57f0
 +/* The resources for a presented image of src_w x src_h; false when Vigie cannot run on it. */
 +bool radv_xclipse_vigie_resources(struct radv_device *device, uint32_t src_w, uint32_t src_h,
 +                                  struct radv_xclipse_vigie_res *res);
++/* Whether the detector runs on the image recorded now, and the present word it gets (present
++ * number, RADV_XCLIPSE_VIGIE_RESET_BIT after a gap). */
++bool radv_xclipse_vigie_gate(struct radv_device *device, uint32_t *present_word);
 +/* Records the detector on an image about to be presented (meta/radv_meta_xclipse_vigie.c). */
 +void radv_xclipse_vigie_detect(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image,
-+                               const VkImageSubresourceRange *range, VkImageLayout layout);
++                               const VkImageSubresourceRange *range, VkImageLayout layout, uint32_t present_word);
 +
 +#define radv_xclipse_vigie_remedy(device) p_atomic_read(&(device)->xclipse_vigie.remedy)
 +
-+/* What a remedy adds to a barrier: wait for every stage, write back and invalidate every cache. */
++/* What remedy r3 adds at command buffer boundaries: wait for every stage, write back and invalidate
++ * every cache. */
 +#define RADV_XCLIPSE_VIGIE_FULL_FLUSH                                                                           \
 +   (AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_CS | AC_BARRIER_SYNC_AND_INV_CB |                     \
 +    AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_INV_ICACHE | AC_BARRIER_INV_SMEM | AC_BARRIER_INV_VMEM |                 \
 +    AC_BARRIER_INV_L2 | AC_BARRIER_WB_L2)
++
++/* What remedies r1 and r2 add to a barrier: wait for every stage, write back and invalidate the
++ * colour and depth caches and invalidate the shader caches. L2 is left alone where every GPU client
++ * goes through it (GFX10+ unless tcc_rb_non_coherent): writing back and invalidating the whole L2
++ * at every barrier costs much and is not what a missing barrier needs there (r3 still does it at
++ * command buffer boundaries). */
++#define RADV_XCLIPSE_VIGIE_SYNC_FLUSH                                                                           \
++   (AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_CS | AC_BARRIER_SYNC_AND_INV_CB |                     \
++    AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_INV_SMEM | AC_BARRIER_INV_VMEM)
++#define radv_xclipse_vigie_sync_flush(pdev)                                                                     \
++   ((pdev)->info.tcc_rb_non_coherent ? RADV_XCLIPSE_VIGIE_FULL_FLUSH : RADV_XCLIPSE_VIGIE_SYNC_FLUSH)
 +
 +#endif
 -- 
