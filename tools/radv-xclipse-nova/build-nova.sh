@@ -4,7 +4,8 @@
 #
 # Driver changes (patches/): rendering fixes, on by default (host write ordering before submit,
 # dual-source PS epilogs for the GFX10.3 SX, BC texel-view coherence, NaN at the colour export,
-# positions without contraction in every pipeline); opt-in GPU power hold
+# positions without contraction in every pipeline); hazard-aware register allocation and
+# scheduling, on by default (debug.radv_xclipse_hazard_aware 0 restores the v12 code); opt-in GPU power hold
 # (debug.radv_xclipse_power_hold) and membarrier before submit (debug.radv_xclipse_hostsync 2);
 # opt-in Vigie flicker measurement and remedies
 # (debug.radv_xclipse_vigie); opt-in shading rate driven by the measured frame time

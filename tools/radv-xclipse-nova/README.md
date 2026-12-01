@@ -37,6 +37,16 @@ Elles deviennent optionnelles :
 Les corrections de rendu, les positions invariantes et les options désactivées ne changent pas. radv-xclipse
 n'a publié aucune version après la v1.9.0 : Nova part toujours de la dernière.
 
+**v13** fait travailler le compilateur de shaders plus finement, sans changer aucun résultat (section 0 septies) :
+
+- **Moins d'attentes dans le GPU.** Le compilateur choisit ses registres et range ses instructions de façon à
+  éviter les cas où le GPU doit vider son pipeline de calcul. Sur les 156 pipelines de FC 27 compilés sur PC, ces
+  attentes passent de 1355 à 772 (−43 %), les fragment shaders perdent 1,5 % de leurs instructions, et les
+  registres utilisés ne changent pas.
+- **Un shader compilé deux fois donne enfin le même code.** Un défaut de Mesa, présent aussi dans la version
+  officielle, laissait une valeur au hasard dans certains échantillonnages de cubemap : la texture lue pouvait
+  changer d'une compilation à l'autre.
+
 ## 0. Corrections de rendu (actives par défaut)
 
 | Défaut | Ce qu'on voit | Réglage |
@@ -372,6 +382,61 @@ c'est la part d'essai à 4 %, qui ne dure que le temps d'une recherche. En régi
 Leur temps réel sur le 540 n'a pas été mesuré : le journal l'affiche (`detector … ms a run`). Si un jeu plante ou
 s'affiche mal avec Vigie actif, revenir à `off` : désactivé, Vigie n'enregistre rien et ne change rien.
 
+## 0 septies. Moins d'attentes dans le GPU, code identique à chaque compilation (actif par défaut, v13)
+
+Sur le Xclipse, ACO produit le jeu d'instructions RDNA3. Dans deux situations, le compilateur doit insérer une
+attente (`s_waitcnt_depctr`) qui laisse finir **tous** les calculs vectoriels en cours avant de continuer :
+
+- un registre de masque (celui qui dit quels pixels prennent quelle branche d'un `v_cndmask`, d'une retenue…)
+  est réécrit puis relu ;
+- le résultat d'une fonction transcendante (racine, inverse, exp, log, sin…) est utilisé trop tôt.
+
+La v13 apprend à deux étapes du compilateur à éviter ces attentes :
+
+- **l'allocation des registres** prend, quand un autre registre est libre, un registre scalaire qui n'a pas
+  servi de masque récemment ;
+- **l'ordonnanceur** compte le prix d'une attente : il place d'abord une autre instruction prête, s'il y en a une.
+
+Seuls le choix des registres et l'ordre des instructions changent : chaque instruction calcule la même valeur,
+l'image est la même.
+
+Mesures sur PC (ACO compile pour un Xclipse 920, wave64, les 156 pipelines enregistrés de FC 27) :
+
+| | v12 | v13 |
+|---|---|---|
+| Attentes `s_waitcnt_depctr` | 1355 | **772 (−43 %)** |
+| dont masques réécrits | 423 | 43 (−90 %) |
+| dont fonctions transcendantes | 932 | 729 (−22 %) |
+| Instructions des fragment shaders | 38 756 | 38 172 (−1,51 %) |
+| Latence estimée des fragment shaders, attentes comprises | | −0,76 % (99 shaders mieux, 7 moins bien, 6 cycles au pire) |
+| Vertex shaders | | mêmes instructions ; latence +5 cycles sur l'ensemble des 156 |
+| Registres VGPR et SGPR | | identiques : même nombre de vagues en parallèle |
+| Validation IR et allocation d'ACO | | aucune erreur |
+| Temps de compilation du corpus | 6,60 s | 6,67 s, dans le bruit de mesure |
+
+Le gain attendu est **petit** : il porte sur environ 1 % du temps des fragment shaders, et seulement quand le GPU
+limite (`LIMITER=GPU/US`, section 1). Il reste 729 attentes sur des fonctions transcendantes. Dans 344 cas,
+l'instruction qui utilise le résultat suit directement : il n'y a rien à placer entre les deux sans changer
+le calcul.
+
+**Code identique à chaque compilation.** En comparant deux compilations du corpus, un shader de FC 27 sortait
+différent à chaque fois. Cause : la fonction de Mesa qui précalcule un échantillonnage de cubemap
+(`cube_amd`) ne fixe pas le numéro de face quand la coordonnée contient un NaN. Le numéro gardait la valeur
+laissée en mémoire (0x55c0, 0x5626, 0x5627 sur trois compilations). Dans un tableau de cubemaps, ce numéro
+désigne aussi le calque, donc la texture lue pouvait changer selon la compilation. La v13 précalcule comme le GPU,
+avec la même structure que LLVM : face 0 pour un NaN, et un résultat identique à l'ancien pour toute autre valeur.
+Vérifié sur 20 millions de coordonnées (`tests/cube_fold.c`). Les 312 shaders du corpus sortent maintenant
+identiques d'une compilation à l'autre. Ce défaut est aussi dans la version officielle de Mesa.
+
+**Pas encore testé sur un vrai Xclipse.** Pour revenir au code de la v12 (le cache de shaders change, donc mesurer
+au deuxième lancement) :
+
+```
+adb shell setprop debug.radv_xclipse_hazard_aware 0
+```
+
+La correction des cubemaps reste active : elle ne change que des shaders dont le résultat était indéfini.
+
 ## 1. Mesurer d'abord : qui limite les FPS ?
 
 Un pilote ne peut accélérer que le travail du GPU. Si l'émulateur attend le **processeur**
@@ -415,11 +480,12 @@ en lisant `fps=` dans `adb logcat -s RADV_PERF` (temps par image = 1000 / fps) :
 | 2 | `adb shell setprop debug.radv_xclipse_invpos 0` (mesurer au 2ᵉ lancement) | c'étaient les positions invariantes (section 0 quinquies) |
 | 3 | `adb shell setprop debug.radv_xclipse_nanfix 0` | c'était le nettoyage des NaN (section 0) : environ 2,5 % de calcul en plus sur les cibles 16 bits |
 | 4 | `adb shell setprop debug.radv_xclipse_hostsync 0` | c'était la synchronisation des écritures (section 0) |
+| 5 | `adb shell setprop debug.radv_xclipse_vrs off` et `adb shell setprop debug.radv_xclipse_nova ""` | c'était le shading adaptatif ou le profil Nova |
+| 6 | `adb shell setprop debug.radv_xclipse_hazard_aware 0` (mesurer au 2ᵉ lancement) | c'était le nouvel ordonnancement de la v13 (section 0 septies) |
 
 À l'inverse, pour vérifier que la v12 a raison de les couper, on peut réactiver les deux anciennes options :
 `adb shell setprop debug.radv_xclipse_power_hold 1` (à mesurer après 10 minutes de jeu) et
 `adb shell setprop debug.radv_xclipse_hostsync 2`. Si une ligne `fps=` monte avec l'une d'elles, il faut me le dire.
-| 5 | `adb shell setprop debug.radv_xclipse_vrs off` et `adb shell setprop debug.radv_xclipse_nova ""` | c'était le shading adaptatif ou le profil Nova |
 
 Une fois le coupable trouvé, on remet les autres réglages à leur valeur par défaut avec `adb shell setprop <nom> ""`.
 
@@ -519,6 +585,8 @@ que les autres leviers sont déjà utilisés, ou hors de portée d'un pilote Vul
 | VRS contenu | — | `debug.radv_xclipse_vrs` content / content-auto, désactivé par défaut (section 0 quater) |
 | Positions invariantes | — | `debug.radv_xclipse_invpos`, actif (section 0 quinquies, v9) |
 | Mesure du clignotement | — | `debug.radv_xclipse_vigie` log / auto, désactivé par défaut (section 0 sexies, v9, coût revu en v11) |
+| Attentes du pipeline vectoriel | insérées sans chercher à les éviter | registres et ordre choisis pour les éviter, `debug.radv_xclipse_hazard_aware`, actif (section 0 septies, v13) |
+| Cubemaps précalculées sur un NaN | face au hasard, code différent à chaque compilation | face calculée comme le GPU (section 0 septies, v13) |
 
 La compilation seule réduit le coût CPU du pilote (enregistrement des commandes, compilation
 des shaders par ACO, donc un peu moins de saccades) : quelques pourcents du temps passé dans le

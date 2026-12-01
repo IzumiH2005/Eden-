@@ -1,0 +1,91 @@
+From b35d5dd718171b29b9d5a85e5e1f9586deb14a0b Mon Sep 17 00:00:00 2001
+From: nova <nova@localhost>
+Date: Tue, 1 Dec 2026 09:09:13 +0000
+Subject: [PATCH] nir: fold cube_amd as the hardware computes it
+
+The constant expression of cube_amd used six independent ifs. When any
+component of the coordinate is NaN, every comparison involving it is
+false, so none of them assigned dst.w and the folded face index was
+whatever the stack held: the same shader compiled to a different
+constant each time. In a cube-array sample the face index also carries
+the layer, so the texel read changed from one compilation to the next.
+
+Seen in the FC 27 corpus: a cube sample whose coordinate folds to NaN
+got 0x55c0, 0x5626 or 0x5627 as face/layer on three compilations of the
+same pipeline.
+
+Fold it with the v_cubeid/v_cubesc/v_cubetc/v_cubema pseudo-code of
+the RDNA ISA guides (the structure LLVM's ConstantFoldAMDGCNCubeIntrinsic
+uses): z-major first, then y-major, otherwise x-major, the sign tests
+failing for NaN. Identical to the previous expression for all 20 million
+non-NaN inputs tested (signed zeros, infinities, denormals, ties); a NaN
+now gives the hardware result (face 0 for an all-NaN coordinate). The
+corpus now compiles to identical code on every run.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JhXcjJKF2XuMu51A3cumta
+---
+ src/compiler/nir/nir_opcodes.py | 42 ++++++++++++++++-----------------
+ 1 file changed, 20 insertions(+), 22 deletions(-)
+
+diff --git a/src/compiler/nir/nir_opcodes.py b/src/compiler/nir/nir_opcodes.py
+index 8523e4d..3d643b5 100644
+--- a/src/compiler/nir/nir_opcodes.py
++++ b/src/compiler/nir/nir_opcodes.py
+@@ -1512,33 +1512,31 @@ triop_shift_pan("rrot", tuint, "(src0 >> shift) |\
+ # and face index
+ # The actual texture coordinates are evaluated from this according to
+ #    dst.yx / abs(dst.z) + 1.5
++# Folded as the hardware computes it (v_cubetc/v_cubesc/v_cubema/v_cubeid pseudo-code of the
++# RDNA ISA guides): z-major first, then y-major, otherwise x-major. A NaN fails every comparison
++# and lands in the x-major branch with face 0, as on the GPU; the previous independent ifs left
++# dst.w unset for a NaN input, so a folded cube coordinate changed from one compilation to the
++# next.
+ unop_horiz("cube_amd", 4, tfloat32, 3, tfloat32, """
+-   dst.x = dst.y = dst.z = 0.0;
+    float absX = fabsf(src0.x);
+    float absY = fabsf(src0.y);
+    float absZ = fabsf(src0.z);
+ 
+-   if (absX >= absY && absX >= absZ) { dst.z = 2 * src0.x; }
+-   if (absY >= absX && absY >= absZ) { dst.z = 2 * src0.y; }
+-   if (absZ >= absX && absZ >= absY) { dst.z = 2 * src0.z; }
+-
+-   if (src0.x >= 0 && absX >= absY && absX >= absZ) {
+-      dst.y = -src0.z; dst.x = -src0.y; dst.w = 0;
+-   }
+-   if (src0.x < 0 && absX >= absY && absX >= absZ) {
+-      dst.y = src0.z; dst.x = -src0.y; dst.w = 1;
+-   }
+-   if (src0.y >= 0 && absY >= absX && absY >= absZ) {
+-      dst.y = src0.x; dst.x = src0.z; dst.w = 2;
+-   }
+-   if (src0.y < 0 && absY >= absX && absY >= absZ) {
+-      dst.y = src0.x; dst.x = -src0.z; dst.w = 3;
+-   }
+-   if (src0.z >= 0 && absZ >= absX && absZ >= absY) {
+-      dst.y = src0.x; dst.x = -src0.y; dst.w = 4;
+-   }
+-   if (src0.z < 0 && absZ >= absX && absZ >= absY) {
+-      dst.y = -src0.x; dst.x = -src0.y; dst.w = 5;
++   if (absZ >= absX && absZ >= absY) {
++      dst.x = -src0.y;
++      dst.y = src0.z < 0 ? -src0.x : src0.x;
++      dst.z = 2 * src0.z;
++      dst.w = src0.z < 0 ? 5 : 4;
++   } else if (absY >= absX) {
++      dst.x = src0.y < 0 ? -src0.z : src0.z;
++      dst.y = src0.x;
++      dst.z = 2 * src0.y;
++      dst.w = src0.y < 0 ? 3 : 2;
++   } else {
++      dst.x = -src0.y;
++      dst.y = src0.x < 0 ? src0.z : -src0.z;
++      dst.z = 2 * src0.x;
++      dst.w = src0.x < 0 ? 1 : 0;
+    }
+ """)
+ 
+-- 
+2.43.0
+

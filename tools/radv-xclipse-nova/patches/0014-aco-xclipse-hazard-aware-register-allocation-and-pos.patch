@@ -1,0 +1,569 @@
+From 0802f1a7ed83312edb071e8aadc59354496b9aae Mon Sep 17 00:00:00 2001
+From: nova <nova@localhost>
+Date: Tue, 1 Dec 2026 09:03:20 +0000
+Subject: [PATCH] aco/xclipse: hazard-aware register allocation and post-RA
+ scheduling
+
+On the GFX11 ISA, insert_NOPs resolves two operand hazards with
+s_waitcnt_depctr, which drains the VALU pipeline:
+- VALUMaskWriteHazard (wave64): an SGPR read as a lane mask by a VALU,
+  rewritten by a VALU or SALU, then read again;
+- VALUTransUseHazard: a VALU reads a transcendental result within 5 VALU
+  and 1 trans.
+
+Register allocation now prefers SGPR definitions outside the lane masks
+read since the last VALU SGPR read (and the last two masks, since the
+post-RA scheduler may hoist a definition above a reader). It is only a
+preference: when nothing else is free the usual choice is kept.
+
+The ILP scheduler tracks the same state in selection order and adds the
+cost of the drain to a candidate that would need or create such a wait,
+so it is chosen only when nothing cheaper is ready.
+
+Only register choice and instruction order change; every instruction
+computes the same value. Measured on the FC 27 pipeline corpus
+(xclipse920, wave64): depctr waits 1355 -> 772, fragment shaders -1.51%
+instructions and -0.76% estimated latency with the drain modelled,
+VGPR/SGPR counts unchanged, ACO IR/RA validation clean, compile time
+within noise.
+
+On by default; RADV_XCLIPSE_HAZARD_AWARE=0 or setprop
+debug.radv_xclipse_hazard_aware 0 restores the previous code.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JhXcjJKF2XuMu51A3cumta
+---
+ src/amd/compiler/aco_ir.cpp                  |   2 +
+ src/amd/compiler/aco_ir.h                    |   1 +
+ src/amd/compiler/aco_register_allocation.cpp | 114 +++++++++++-
+ src/amd/compiler/aco_scheduler_ilp.cpp       | 184 ++++++++++++++++++-
+ src/amd/compiler/aco_shader_info.h           |   5 +
+ src/amd/vulkan/radv_device.c                 |  14 +-
+ src/amd/vulkan/radv_shader.c                 |   1 +
+ src/amd/vulkan/radv_shader.h                 |   4 +-
+ 8 files changed, 315 insertions(+), 10 deletions(-)
+
+diff --git a/src/amd/compiler/aco_ir.cpp b/src/amd/compiler/aco_ir.cpp
+index b57f8c9..6cbdf6e 100644
+--- a/src/amd/compiler/aco_ir.cpp
++++ b/src/amd/compiler/aco_ir.cpp
+@@ -138,6 +138,8 @@ init_program(Program* program, Stage stage, const struct aco_shader_info* info,
+    program->dev.no_delay_alu = options->no_delay_alu;
+    program->dev.no_permlane64 = options->no_permlane64;
+    program->dev.ldsdir_valu_drain = options->ldsdir_valu_drain;
++   program->dev.hazard_aware = options->hazard_aware && program->gfx_level >= GFX11 &&
++                               program->gfx_level < GFX11_5;
+ 
+    if (program->gfx_level >= GFX12) {
+       program->dev.scratch_global_offset_min = -8388608;
+diff --git a/src/amd/compiler/aco_ir.h b/src/amd/compiler/aco_ir.h
+index 343fa51..9728dc3 100644
+--- a/src/amd/compiler/aco_ir.h
++++ b/src/amd/compiler/aco_ir.h
+@@ -2310,6 +2310,7 @@ struct DeviceInfo {
+    bool no_delay_alu = false;
+    bool no_permlane64 = false;
+    bool ldsdir_valu_drain = false;
++   bool hazard_aware = false;
+ 
+    int32_t scratch_global_offset_min;
+    int32_t scratch_global_offset_max;
+diff --git a/src/amd/compiler/aco_register_allocation.cpp b/src/amd/compiler/aco_register_allocation.cpp
+index 0272100..08fd3ba 100644
+--- a/src/amd/compiler/aco_register_allocation.cpp
++++ b/src/amd/compiler/aco_register_allocation.cpp
+@@ -161,6 +161,16 @@ struct ra_ctx {
+    uint16_t max_used_vgpr = 0;
+    RegisterDemand limit;
+    std::bitset<512> war_hint;
++   /* dev.hazard_aware, wave64: SGPRs a VALU has read as a lane mask since the last VALU that read
++    * any SGPR. A VALU or SALU write to one of them followed by a read is the VALUMaskWriteHazard
++    * that insert_NOPs resolves with s_waitcnt_depctr va_vcc/va_sdst/sa_sdst(0), so new SGPR
++    * definitions avoid them when another register is free. */
++   std::bitset<128> lm_read;
++   /* The lane masks of the last two lane-mask reads, whatever came in between: the post-RA
++    * scheduler can move a definition above the previous reader, so it avoids these too. */
++   std::bitset<128> lm_recent;
++   PhysReg lm_last[2] = {PhysReg(128), PhysReg(128)};
++   bool lm_avoid = false;
+    PhysRegIterator rr_sgpr_it;
+    PhysRegIterator rr_vgpr_it;
+    BITSET_DECLARE(preserved, 512) = {};
+@@ -188,9 +198,81 @@ struct ra_ctx {
+       sgpr_bounds = program->max_reg_demand.sgpr;
+       vgpr_bounds = program->max_reg_demand.vgpr;
+       num_linear_vgprs = 0;
++      lm_avoid = program->dev.hazard_aware && program->wave_size == 64;
+    }
+ };
+ 
++/* Whether writing an SGPR in ctx.lm_read with this instruction would start a VALUMaskWriteHazard.
++ * Mirrors insert_NOPs: a VALU that reads any SGPR (below exec) clears the lane-mask state before
++ * its own write is considered. */
++bool
++lm_write_can_hazard(const ra_ctx& ctx, const Instruction* instr)
++{
++   if (!ctx.lm_avoid || (ctx.lm_read.none() && ctx.lm_recent.none()))
++      return false;
++   if (instr->isSALU())
++      return true;
++   if (!instr->isVALU())
++      return false;
++   for (const Operand& op : instr->operands) {
++      if (!op.isConstant() && op.physReg().reg() < 126)
++         return false;
++   }
++   return true;
++}
++
++bool
++lm_conflict(const ra_ctx& ctx, PhysReg reg, unsigned size)
++{
++   for (unsigned i = 0; i < size; i++) {
++      if (reg.reg() + i < 128 && (ctx.lm_read[reg.reg() + i] || ctx.lm_recent[reg.reg() + i]))
++         return true;
++   }
++   return false;
++}
++
++/* Update ctx.lm_read after instr, as insert_NOPs does for VALUMaskWriteHazard. */
++void
++lm_track(ra_ctx& ctx, const Instruction* instr)
++{
++   if (!ctx.lm_avoid || !instr->isVALU())
++      return;
++   for (const Operand& op : instr->operands) {
++      if (!op.isConstant() && op.physReg().reg() < 126) {
++         ctx.lm_read.reset();
++         break;
++      }
++   }
++   switch (instr->opcode) {
++   case aco_opcode::v_addc_co_u32:
++   case aco_opcode::v_subb_co_u32:
++   case aco_opcode::v_subbrev_co_u32:
++   case aco_opcode::v_cndmask_b16:
++   case aco_opcode::v_cndmask_b32:
++   case aco_opcode::v_div_fmas_f32:
++   case aco_opcode::v_div_fmas_f64: {
++      PhysReg mask = instr->operands.back().physReg();
++      if (mask != exec && mask.reg() + 1 < 128) {
++         ctx.lm_read.set(mask.reg());
++         ctx.lm_read.set(mask.reg() + 1);
++         if (mask != ctx.lm_last[0]) {
++            ctx.lm_last[1] = ctx.lm_last[0];
++            ctx.lm_last[0] = mask;
++         }
++         ctx.lm_recent.reset();
++         for (PhysReg last : ctx.lm_last) {
++            if (last.reg() + 1 < 128) {
++               ctx.lm_recent.set(last.reg());
++               ctx.lm_recent.set(last.reg() + 1);
++            }
++         }
++      }
++      break;
++   }
++   default: break;
++   }
++}
++
+ /* Half-open register interval used in "sliding window"-style for-loops */
+ struct PhysRegInterval {
+    PhysReg lo_;
+@@ -1930,16 +2012,23 @@ get_reg(ra_ctx& ctx, const RegisterFile& reg_file, Temp temp,
+ 
+    std::optional<PhysReg> res;
+ 
++   /* Lane-mask hazard avoidance (see ra_ctx::lm_read): only for definitions, and only as a
++    * preference: when nothing else is free the usual choice is kept. */
++   const bool lm_avoid = operand_index == -1 && temp.type() == RegType::sgpr &&
++                         lm_write_can_hazard(ctx, instr.get());
++   auto lm_ok = [&](PhysReg reg) -> bool
++   { return !lm_avoid || !lm_conflict(ctx, reg, temp.size()); };
++
+    if (ctx.assignments[temp.id()].affinity) {
+       assignment& affinity = ctx.assignments[ctx.assignments[temp.id()].affinity];
+       if (affinity.assigned) {
+          res =
+             get_reg_affinity(ctx, reg_file, temp, parallelcopies, instr, operand_index, affinity);
+-         if (res)
++         if (res && lm_ok(*res))
+             return *res;
+       }
+    }
+-   if (ctx.assignments[temp.id()].precolor_affinity) {
++   if (ctx.assignments[temp.id()].precolor_affinity && lm_ok(ctx.assignments[temp.id()].reg)) {
+       if (get_reg_specified(ctx, reg_file, temp.regClass(), instr, ctx.assignments[temp.id()].reg,
+                             operand_index, false))
+          return ctx.assignments[temp.id()].reg;
+@@ -1947,7 +2036,7 @@ get_reg(ra_ctx& ctx, const RegisterFile& reg_file, Temp temp,
+ 
+    if (ctx.vectors.find(temp.id()) != ctx.vectors.end()) {
+       res = get_reg_vector(ctx, reg_file, temp, instr, operand_index);
+-      if (res)
++      if (res && lm_ok(*res))
+          return *res;
+    }
+ 
+@@ -1955,7 +2044,7 @@ get_reg(ra_ctx& ctx, const RegisterFile& reg_file, Temp temp,
+       for (const Operand& op : instr->operands) {
+          if (op.isTemp() && op.isFirstKillBeforeDef() && op.regClass() == temp.regClass()) {
+             assert(op.isFixed());
+-            if (op.physReg() == vcc || op.physReg() == vcc_hi)
++            if (op.physReg() == vcc || op.physReg() == vcc_hi || !lm_ok(op.physReg()))
+                continue;
+             if (get_reg_specified(ctx, reg_file, temp.regClass(), instr, op.physReg(),
+                                   operand_index))
+@@ -1966,6 +2055,19 @@ get_reg(ra_ctx& ctx, const RegisterFile& reg_file, Temp temp,
+ 
+    DefInfo info(ctx, instr, temp.regClass(), operand_index);
+ 
++   if (lm_avoid && !ctx.policy.skip_optimistic_path && !ctx.policy.use_compact_relocate) {
++      /* The lane-mask registers are blocked like WAR hints for this one search. */
++      std::bitset<512> saved_war_hint = ctx.war_hint;
++      for (unsigned i = 0; i < 128; i++) {
++         if (ctx.lm_read[i] || ctx.lm_recent[i])
++            ctx.war_hint.set(i);
++      }
++      std::optional<std::pair<PhysReg, uint32_t>> simple = get_reg_simple(ctx, reg_file, info);
++      ctx.war_hint = saved_war_hint;
++      if (simple)
++         return simple->first;
++   }
++
+    if (!ctx.policy.skip_optimistic_path && !ctx.policy.use_compact_relocate) {
+       /* try to find space without live-range splits */
+       std::optional<std::pair<PhysReg, uint32_t>> simple = get_reg_simple(ctx, reg_file, info);
+@@ -3917,6 +4019,9 @@ register_allocation(Program* program, ra_test_policy policy)
+       /* initialize register file */
+       RegisterFile register_file = init_reg_file(ctx, program->live.live_in, block);
+       ctx.war_hint.reset();
++      ctx.lm_read.reset();
++      ctx.lm_recent.reset();
++      ctx.lm_last[0] = ctx.lm_last[1] = PhysReg(128);
+       ctx.rr_vgpr_it = {PhysReg{256}};
+       ctx.rr_sgpr_it = {PhysReg{0}};
+ 
+@@ -4289,6 +4394,7 @@ register_allocation(Program* program, ra_test_policy policy)
+             instr->format = asVOP3(instr->format);
+          }
+ 
++         lm_track(ctx, instr_it->get());
+          instructions.emplace_back(std::move(*instr_it));
+ 
+          /* If we split any vectors to resolve packing constraints, recreate the vectors here.
+diff --git a/src/amd/compiler/aco_scheduler_ilp.cpp b/src/amd/compiler/aco_scheduler_ilp.cpp
+index bcaa936..907521b 100644
+--- a/src/amd/compiler/aco_scheduler_ilp.cpp
++++ b/src/amd/compiler/aco_scheduler_ilp.cpp
+@@ -83,8 +83,178 @@ struct SchedILPContext {
+ 
+    mask_t vopd_odd_mask = 0;
+    mask_t vopd_even_mask = 0;
++
++   /* dev.hazard_aware (GFX11 ISA): the operand hazard state insert_NOPs keeps, updated in the
++    * order instructions are selected, so that a candidate which would need an
++    * s_waitcnt_depctr (a wait for every outstanding VALU) is only chosen when nothing cheaper is
++    * ready. */
++   bool hazard_aware = false;
++   /* VALUTransUseHazard: VGPRs written by a transcendental VALU and the VALU/trans counts at
++    * that write. */
++   BITSET_DECLARE(trans_wr, 256) = {0};
++   uint32_t trans_wr_valu[256];
++   uint32_t trans_wr_trans[256];
++   uint32_t valu_count = 0;
++   uint32_t trans_count = 0;
++   /* VALUMaskWriteHazard (wave64): SGPRs read as a lane mask by a VALU since the last VALU that
++    * read an SGPR, and those of them rewritten since by a VALU or SALU. */
++   std::bitset<128> lm_read;
++   std::bitset<128> lm_wr_valu;
++   std::bitset<128> lm_wr_salu;
+ };
+ 
++/* Estimated cost of the s_waitcnt_depctr a hazard needs: it drains the VALU pipeline. */
++constexpr int hazard_wait_cycles = 6;
++
++bool
++hazard_would_wait(const SchedILPContext& ctx, const Instruction* instr)
++{
++   if (instr->isVALU()) {
++      for (const Operand& op : instr->operands) {
++         if (op.isConstant() || op.physReg().reg() < 256)
++            continue;
++         for (unsigned i = 0; i < op.size(); i++) {
++            unsigned v = op.physReg().reg() - 256 + i;
++            if (v < 256 && BITSET_TEST(ctx.trans_wr, v) &&
++                ctx.valu_count - ctx.trans_wr_valu[v] <= 5 &&
++                ctx.trans_count - ctx.trans_wr_trans[v] <= 1)
++               return true;
++         }
++      }
++   }
++   if (ctx.program->wave_size == 64 && (instr->isVALU() || instr->isSALU()) &&
++       (ctx.lm_wr_valu.any() || ctx.lm_wr_salu.any())) {
++      for (const Operand& op : instr->operands) {
++         if (op.isConstant() || op.physReg().reg() >= 128)
++            continue;
++         for (unsigned i = 0; i < op.size(); i++) {
++            unsigned r = op.physReg().reg() + i;
++            if (r < 128 && (ctx.lm_wr_valu[r] || ctx.lm_wr_salu[r]))
++               return true;
++         }
++      }
++   }
++   return false;
++}
++
++/* Whether instr rewrites an SGPR that a VALU has read as a lane mask: its next reader would then
++ * need an s_waitcnt_depctr. */
++bool
++hazard_would_create(const SchedILPContext& ctx, const Instruction* instr)
++{
++   if (ctx.program->wave_size != 64 || ctx.lm_read.none() || instr->definitions.empty())
++      return false;
++
++   const Definition* def;
++   if (instr->isSALU()) {
++      def = &instr->definitions[0];
++   } else if (instr->isVALU()) {
++      for (const Operand& op : instr->operands) {
++         if (!op.isConstant() && op.physReg().reg() < 126)
++            return false; /* resets the lane-mask state first */
++      }
++      def = &instr->definitions.back();
++      if (def->getTemp().type() != RegType::sgpr)
++         return false;
++   } else {
++      return false;
++   }
++
++   for (unsigned i = 0; i < def->size(); i++) {
++      unsigned r = def->physReg().reg() + i;
++      if (r < 128 && ctx.lm_read[r])
++         return true;
++   }
++   return false;
++}
++
++/* Advance the hazard state past instr, as insert_NOPs will (a needed wait clears what it
++ * covers). */
++void
++hazard_update(SchedILPContext& ctx, const Instruction* instr)
++{
++   if (hazard_would_wait(ctx, instr)) {
++      /* Approximate the waits as one full VALU drain (va_vdst(0) semantics). */
++      BITSET_ZERO(ctx.trans_wr);
++      ctx.lm_wr_valu.reset();
++      ctx.lm_wr_salu.reset();
++   }
++
++   const bool wave64 = ctx.program->wave_size == 64;
++   if (wave64 && instr->isSALU()) {
++      for (const Definition& def : instr->definitions) {
++         unsigned r = def.physReg().reg();
++         bool hit = false;
++         for (unsigned i = 0; i < def.size(); i++)
++            hit |= r + i < 128 && ctx.lm_read[r + i];
++         if (hit) {
++            for (unsigned i = 0; i < def.size() && r + i < 128; i++)
++               ctx.lm_wr_salu.set(r + i);
++         }
++      }
++   }
++
++   if (!instr->isVALU())
++      return;
++
++   const bool is_trans = instr->isTrans();
++   ctx.valu_count++;
++   if (is_trans)
++      ctx.trans_count++;
++   for (const Definition& def : instr->definitions) {
++      if (def.physReg().reg() < 256)
++         continue;
++      for (unsigned i = 0; i < def.size(); i++) {
++         unsigned v = def.physReg().reg() - 256 + i;
++         if (v >= 256)
++            break;
++         if (is_trans) {
++            BITSET_SET(ctx.trans_wr, v);
++            ctx.trans_wr_valu[v] = ctx.valu_count;
++            ctx.trans_wr_trans[v] = ctx.trans_count;
++         }
++      }
++   }
++
++   if (!wave64)
++      return;
++   for (const Operand& op : instr->operands) {
++      if (!op.isConstant() && op.physReg().reg() < 126) {
++         ctx.lm_read.reset();
++         break;
++      }
++   }
++   if (!instr->definitions.empty() &&
++       instr->definitions.back().getTemp().type() == RegType::sgpr) {
++      const Definition& def = instr->definitions.back();
++      unsigned r = def.physReg().reg();
++      bool hit = false;
++      for (unsigned i = 0; i < def.size(); i++)
++         hit |= r + i < 128 && ctx.lm_read[r + i];
++      if (hit) {
++         for (unsigned i = 0; i < def.size() && r + i < 128; i++)
++            ctx.lm_wr_valu.set(r + i);
++      }
++   }
++   switch (instr->opcode) {
++   case aco_opcode::v_addc_co_u32:
++   case aco_opcode::v_subb_co_u32:
++   case aco_opcode::v_subbrev_co_u32:
++   case aco_opcode::v_cndmask_b16:
++   case aco_opcode::v_cndmask_b32:
++   case aco_opcode::v_div_fmas_f32:
++   case aco_opcode::v_div_fmas_f64: {
++      PhysReg mask = instr->operands.back().physReg();
++      if (mask != exec && mask.reg() + 1 < 128) {
++         ctx.lm_read.set(mask.reg());
++         ctx.lm_read.set(mask.reg() + 1);
++      }
++      break;
++   }
++   default: break;
++   }
++}
++
+ int
+ get_register_latency(const SchedILPContext& ctx, unsigned reg)
+ {
+@@ -789,7 +959,8 @@ select_instruction_ilp(const SchedILPContext& ctx)
+     */
+    bool prefer_vintrp = ctx.prev_info.instr && ctx.prev_info.instr->isVINTRP();
+ 
+-   /* Select the instruction with lowest wait_cycles of all candidates. */
++   /* Select the instruction with lowest wait_cycles of all candidates. With hazard_aware, a
++    * candidate that would need an s_waitcnt_depctr also pays for that wait. */
+    unsigned idx = -1u;
+    bool idx_vintrp = false;
+    int32_t wait_cycles = INT32_MAX;
+@@ -801,12 +972,16 @@ select_instruction_ilp(const SchedILPContext& ctx)
+          continue;
+ 
+       bool is_vintrp = prefer_vintrp && candidate.instr->isVINTRP();
++      int32_t cycles = candidate.wait_cycles;
++      if (ctx.hazard_aware &&
++          (hazard_would_wait(ctx, candidate.instr) || hazard_would_create(ctx, candidate.instr)))
++         cycles = MAX2(cycles, 0) + hazard_wait_cycles;
+ 
+       if (idx == -1u || (is_vintrp && !idx_vintrp) ||
+-          (is_vintrp == idx_vintrp && candidate.wait_cycles < wait_cycles)) {
++          (is_vintrp == idx_vintrp && cycles < wait_cycles)) {
+          idx = i;
+          idx_vintrp = is_vintrp;
+-         wait_cycles = candidate.wait_cycles;
++         wait_cycles = cycles;
+       }
+    }
+ 
+@@ -1008,6 +1183,8 @@ do_schedule(SchedILPContext& ctx, It& insert_it, It& remove_it, It instructions_
+          ctx.prev_vopd_info = ctx.vopd[next_idx];
+       }
+ 
++      if (ctx.hazard_aware)
++         hazard_update(ctx, next_instr);
+       remove_entry(ctx, next_instr, next_idx);
+       ctx.nodes[next_idx].instr = NULL;
+ 
+@@ -1026,6 +1203,7 @@ void
+ schedule_ilp(Program* program)
+ {
+    SchedILPContext ctx = {program};
++   ctx.hazard_aware = program->dev.hazard_aware;
+ 
+    for (Block& block : program->blocks) {
+       if (block.instructions.empty())
+diff --git a/src/amd/compiler/aco_shader_info.h b/src/amd/compiler/aco_shader_info.h
+index a92579d..595ea1e 100644
+--- a/src/amd/compiler/aco_shader_info.h
++++ b/src/amd/compiler/aco_shader_info.h
+@@ -175,6 +175,11 @@ struct aco_compiler_options {
+     * (paulowesll/mesa a0191be5f8: a flat input returned a v_min3_f32 result issued 7 VALUs
+     * earlier). */
+    bool ldsdir_valu_drain;
++   /* Nova (GFX11 ISA, wave64): register allocation and post-RA scheduling avoid the operand
++    * hazards that make insert_NOPs emit s_waitcnt_depctr (VALUMaskWriteHazard on lane masks,
++    * VALUTransUseHazard on transcendental results). Only register choice and instruction order
++    * change; every instruction computes the same value. */
++   bool hazard_aware;
+    /* Global/scratch immediate offsets are 12-bit signed (-2048..2047) as on RDNA2, although the
+     * GFX11 encoding has a 13-bit field. Measured on the Xclipse 920 (probe/gfx/rt/goffprobe): a
+     * global access at +2800 or +4092 lands 4 KiB low. */
+diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+index 5a358c8..483cc8b 100644
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -1300,7 +1300,7 @@ radv_xclipse_power_hold_put(void)
+  * default; RADV_XCLIPSE_<NAME>=1 or setprop debug.radv_xclipse_<name> 1 turns one on. They are part
+  * of compiler_info.hw, so the shader cache key changes with them. */
+ static bool
+-radv_xclipse_isa_opt(const char *env_name, const char *prop_name)
++radv_xclipse_opt(const char *env_name, const char *prop_name, bool def)
+ {
+    const char *e = getenv(env_name);
+    if (e && e[0])
+@@ -1310,7 +1310,13 @@ radv_xclipse_isa_opt(const char *env_name, const char *prop_name)
+    if (__system_property_get(prop_name, p) > 0 && p[0])
+       return atoi(p) != 0;
+ #endif
+-   return false;
++   return def;
++}
++
++static bool
++radv_xclipse_isa_opt(const char *env_name, const char *prop_name)
++{
++   return radv_xclipse_opt(env_name, prop_name, false);
+ }
+ 
+ static void
+@@ -1408,6 +1414,10 @@ radv_device_init_compiler_info(struct radv_device *device)
+             .xclipse_permlane64 =
+                gfx11_isa && (radv_xclipse_nova_level() >= 2 ||
+                              radv_xclipse_isa_opt("RADV_XCLIPSE_PERMLANE64", "debug.radv_xclipse_permlane64")),
++            /* On by default; RADV_XCLIPSE_HAZARD_AWARE=0 or setprop debug.radv_xclipse_hazard_aware 0
++             * restores the v12 code generation. */
++            .xclipse_hazard_aware =
++               gfx11_isa && radv_xclipse_opt("RADV_XCLIPSE_HAZARD_AWARE", "debug.radv_xclipse_hazard_aware", true),
+             .hw_scratch_base = pdev->info.family == CHIP_TITAN,
+             .gfx11_ngg = radv_use_gfx11_streamout(pdev),
+          },
+diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+index 53eed01..8c763c0 100644
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -3672,6 +3672,7 @@ radv_aco_fill_compiler_options(struct aco_compiler_options *aco_info, const stru
+    aco_info->no_delay_alu = compiler_info->hw.gfx11_isa && !compiler_info->hw.xclipse_delay_alu;
+    aco_info->no_permlane64 = compiler_info->hw.gfx11_isa && !compiler_info->hw.xclipse_permlane64;
+    aco_info->ldsdir_valu_drain = compiler_info->hw.gfx11_isa;
++   aco_info->hazard_aware = compiler_info->hw.gfx11_isa && compiler_info->hw.xclipse_hazard_aware;
+    aco_info->gfx10_global_offsets = compiler_info->hw.gfx11_isa;
+    aco_info->swizzle_no_idxen = compiler_info->hw.gfx11_isa;
+    /* Set per shader in shader_compile(): RADV's own shaders only. */
+diff --git a/src/amd/vulkan/radv_shader.h b/src/amd/vulkan/radv_shader.h
+index df6ad92..aba11f0 100644
+--- a/src/amd/vulkan/radv_shader.h
++++ b/src/amd/vulkan/radv_shader.h
+@@ -570,7 +570,9 @@ struct radv_compiler_info {
+       uint32_t xclipse_vopd : 1;
+       uint32_t xclipse_delay_alu : 1;
+       uint32_t xclipse_permlane64 : 1;
+-      uint32_t padding : 9;
++      /* Nova, on by default: hazard-aware register allocation and scheduling (aco hazard_aware). */
++      uint32_t xclipse_hazard_aware : 1;
++      uint32_t padding : 8;
+    } hw;
+ 
+    /* Misc values included as part of the cache key */
+-- 
+2.43.0
+
