@@ -47,6 +47,10 @@ n'a publié aucune version après la v1.9.0 : Nova part toujours de la dernière
   officielle, laissait une valeur au hasard dans certains échantillonnages de cubemap : la texture lue pouvait
   changer d'une compilation à l'autre.
 
+**v14** réduit le travail du processeur à chaque dessin, sans changer les commandes envoyées au GPU (section 0 octies) :
+de 26 à 35 % d'instructions en moins par dessin dans le pilote, mesuré sur PC. Les commandes écrites pour le GPU
+sont identiques octet pour octet à celles de la v13.
+
 ## 0. Corrections de rendu (actives par défaut)
 
 | Défaut | Ce qu'on voit | Réglage |
@@ -437,6 +441,81 @@ adb shell setprop debug.radv_xclipse_hazard_aware 0
 
 La correction des cubemaps reste active : elle ne change que des shaders dont le résultat était indéfini.
 
+## 0 octies. Moins de travail processeur par dessin (actif par défaut, v14)
+
+À chaque dessin, l'émulateur appelle le pilote plusieurs fois : lier un pipeline, des descripteurs, des vertex
+buffers, des constantes, puis dessiner. Le pilote traduit ces appels en commandes pour le GPU. La v14 fait le
+même travail avec moins d'instructions. Les commandes produites ne changent pas :
+
+- **Écritures de registres.** Sur le Xclipse 540, chaque écriture de registre passe par une table de
+  correspondance propre au TITAN. Avant, chaque écriture relisait plusieurs réglages (une dizaine
+  d'instructions). La v14 les résume une fois au démarrage en un seul mode. Dans le cas normal, une adresse
+  connue à la compilation est convertie à la compilation, et une adresse variable coûte une lecture de table.
+  Les tables sont remplies à partir de la fonction d'origine et vérifiées au démarrage.
+- **Journal et prélecture DMA.** Le pilote ne prépare plus les arguments d'un message de journal qui ne sera
+  pas affiché. Il ne calcule plus non plus une prélecture DMA que le Xclipse ignore.
+- **Descripteurs.**
+  - Une seule suite de paquets pour tous les étages graphiques.
+  - L'adresse des registres de chaque jeu de descripteurs est calculée une fois par shader au lieu d'une fois
+    par dessin.
+  - Relier les jeux déjà liés (sans offset dynamique) ne fait plus rien, comme le pilote d'origine le faisait
+    jeu par jeu.
+  - Les mots constants d'un descripteur de buffer sont calculés au démarrage. Ce raccourci n'est utilisé que
+    s'il a redonné exactement le résultat du calcul complet sur un jeu d'adresses et de tailles de test.
+- **Entrée des sommets.** Ce que `vkCmdSetVertexInputEXT` déduit de chaque format est calculé une fois au
+  démarrage. Les descripteurs de vertex buffers lisent leurs constantes une fois par envoi au lieu d'une fois
+  par attribut.
+- **Prologues et épilogues de shaders.** Une petite mémoire par command buffer garde le dernier résultat de la
+  recherche dans le cache des morceaux de shaders. Elle ne renvoie que des morceaux que ce cache a déjà
+  renvoyés pour la même clé, et ces morceaux restent valides jusqu'à la destruction du device.
+
+**Comment c'est vérifié.** Un banc rejoue les mêmes 4000 dessins à travers le pilote compilé pour PC, avec
+l'identité du Xclipse 540, et enregistre tout ce que le pilote écrit pour le GPU. Il couvre quatre cas :
+
+- **A** : un pipeline différent à chaque dessin, le pire cas ;
+- **B** : un changement de pipeline une fois sur quatre ;
+- **C** : un pipeline par passe de 400 dessins, le plus proche de Peanuts (push descriptors, entrée des sommets
+  dynamique) ;
+- **D** : ce qu'utilise Eden. On y trouve des push descriptors par template, des jeux de descripteurs alloués
+  et remplis à chaque dessin avec un offset dynamique, des constantes poussées, des dessins non indexés et
+  instanciés, et des dispatchs de calcul entre les passes.
+
+Dans les quatre cas, les commandes et les données envoyées au GPU sont **identiques octet pour octet** à celles
+de la v13, y compris avec `RADV_XCLIPSE_MAPFAST=0`. La mémoire des jeux de descripteurs est identique aussi.
+Dans D, 16 octets de remplissage par descripteur d'image poussé varient d'une exécution à l'autre, dans les deux
+versions. Le pilote d'origine ne les initialise jamais et le GPU ne les lit pas. Avec un remplissage fixe
+(`MALLOC_PERTURB_`), tout est identique. Le compilateur de shaders n'a pas changé : le corpus FC 27 sort
+identique.
+
+Mesures sur PC (x86, GCC -O3). Instructions du pilote par dessin (callgrind) et temps minimal par dessin :
+
+| Cas | v13 instr./dessin | v14 instr./dessin | v13 ns/dessin | v14 ns/dessin |
+|---|---|---|---|---|
+| A, pipeline à chaque dessin | 7739 | **5209 (−32,7 %)** | 726 | **444 (−38,9 %)** |
+| B, changement 1 fois sur 4 | 3389 | **2242 (−33,8 %)** | 280 | **222 (−20,7 %)** |
+| C, profil Peanuts | 1966 | **1279 (−34,9 %)** | 126 | **95 (−24,5 %)** |
+| D, profil Eden | 3578 | **2662 (−25,6 %)** | 348 | **276 (−20,6 %)** |
+
+**L'échelle réelle.** Le pilote ne prend qu'une petite part du temps processeur d'un émulateur : environ 0,5 à
+2 ms par image, selon le nombre de dessins. Pour 3000 dessins par image, la v14 économise environ 0,1 à 0,2 ms par
+image sur ce PC. Sur l'A720 du téléphone, l'économie devrait être du même ordre ou un peu plus grande : c'est une
+estimation. La v14 rend le pilote plus léger, mais elle ne fera pas à elle seule passer une image de 40 ms à 30 ms.
+Les pics de 40 ms viennent plus probablement de la compilation des shaders (environ 15 ms par pipeline sur PC).
+
+Deux pistes essayées ont été abandonnées, parce qu'elles ralentissaient un des cas. La première lisait le mode
+des registres une fois par bloc de commandes au lieu d'une fois par écriture. La seconde sortait de la boucle le
+calcul des constantes de buffer, dans `vkUpdateDescriptorSets`.
+
+**Pas encore testé sur un vrai Xclipse.** Deux options permettent de comparer avec les anciens chemins :
+
+```
+adb shell setprop debug.radv_xclipse_mapfast 0    # conversion des registres : chemin général
+adb shell setprop debug.radv_xclipse_epimemo 0    # sans la mémoire des épilogues
+```
+
+Les autres changements n'ont pas d'option : ils font les mêmes calculs que le code d'origine, dans un autre
+ordre ou une seule fois.
+
 ## 1. Mesurer d'abord : qui limite les FPS ?
 
 Un pilote ne peut accélérer que le travail du GPU. Si l'émulateur attend le **processeur**
@@ -587,6 +666,7 @@ que les autres leviers sont déjà utilisés, ou hors de portée d'un pilote Vul
 | Mesure du clignotement | — | `debug.radv_xclipse_vigie` log / auto, désactivé par défaut (section 0 sexies, v9, coût revu en v11) |
 | Attentes du pipeline vectoriel | insérées sans chercher à les éviter | registres et ordre choisis pour les éviter, `debug.radv_xclipse_hazard_aware`, actif (section 0 septies, v13) |
 | Cubemaps précalculées sur un NaN | face au hasard, code différent à chaque compilation | face calculée comme le GPU (section 0 septies, v13) |
+| Travail processeur par dessin | — | −26 à −35 % d'instructions, mêmes commandes GPU ; `debug.radv_xclipse_mapfast` 0 et `debug.radv_xclipse_epimemo` 0 pour comparer (section 0 octies, v14) |
 
 La compilation seule réduit le coût CPU du pilote (enregistrement des commandes, compilation
 des shaders par ACO, donc un peu moins de saccades) : quelques pourcents du temps passé dans le

@@ -8,7 +8,8 @@
 # scheduling, on by default (debug.radv_xclipse_hazard_aware 0 restores the v12 code); opt-in GPU power hold
 # (debug.radv_xclipse_power_hold) and membarrier before submit (debug.radv_xclipse_hostsync 2);
 # opt-in Vigie flicker measurement and remedies
-# (debug.radv_xclipse_vigie); opt-in shading rate driven by the measured frame time
+# (debug.radv_xclipse_vigie); less CPU per draw with the same command stream (v14,
+# debug.radv_xclipse_mapfast / debug.radv_xclipse_epimemo 0 for A/B); opt-in shading rate driven by the measured frame time
 # or by the content of the previous frame (debug.radv_xclipse_vrs); opt-in RDNA3 ISA features
 # and the debug.radv_xclipse_nova profile (wave32, WGP always-on). Build differences from radv-xclipse's
 # own build.sh:

@@ -1,0 +1,2151 @@
+From 304705441a69033f6ef48d14679d3e214aaf90e4 Mon Sep 17 00:00:00 2001
+From: nova <nova@localhost>
+Date: Tue, 1 Dec 2026 21:13:51 +0000
+Subject: [PATCH] radv/xclipse: less CPU per draw, same command stream
+
+Per-draw CPU work in the command buffer path, measured on a replay
+bench that records the same command sequence through the driver's
+entry points (x86 build with a no-op DRM shim, Xclipse 540 identity):
+
+- register writes: the TITAN register map is folded into one mode byte
+  at init (OFF / kernel map / general). In the kernel-map mode a
+  constant offset folds at compile time, a variable one is a table
+  lookup; the tables are filled from the kernel map itself and checked
+  at init. RADV_XCLIPSE_MAPFAST=0 (debug.radv_xclipse_mapfast) forces
+  the general path;
+- the log switch is tested inline, and trace arguments are only built
+  when the trace prints; the CP DMA prefetch knob is a global tested
+  before computing a prefetch that would be dropped;
+- descriptor sets: one packet stream for every graphics stage, a
+  cheaper run scan, and the SET_SH_REG offset of each set precomputed
+  per shader (kernel-map and OFF modes only);
+- vkCmdBindDescriptorSets returns early when it rebinds the sets that
+  are already bound and valid without dynamic offsets (what
+  radv_bind_descriptor_sets would do, set by set); the Vulkan 1.0
+  push/bind entry points no longer go through the runtime's generic
+  wrappers;
+- buffer descriptors: the address- and size-independent words of the
+  raw buffer descriptor are computed at init and used only when they
+  reproduced the full builder bit for bit on the test set; UBO/SSBO
+  writes take a loop with the type, count and stride read once;
+- vertex input: per-format results of vkCmdSetVertexInputEXT computed
+  once; vertex descriptor constants loaded once per flush;
+  CmdBindVertexBuffers2 shares the per-binding body of
+  CmdBindVertexBuffers3KHR instead of building an info array;
+- VS prolog and PS epilog lookups: a per command buffer 2-way memo
+  keyed by the whole key/state in front of the shader-part cache
+  (RADV_XCLIPSE_EPIMEMO=0 / debug.radv_xclipse_epimemo turns the
+  epilog memo off). Entries only hold parts the cache returned, which
+  live until the device is destroyed.
+
+Exactness: the indirect buffers and the upload buffer written by the
+driver are byte-identical to the previous version on four replay
+scenarios (random pipeline per draw, 25% switches, one pipeline per
+pass, and a pool/template/push-template/compute mix), also with
+RADV_XCLIPSE_MAPFAST=0; descriptor set memory is identical too. The
+shader corpus compiles to identical binaries (no compiler change).
+
+Instructions per draw (callgrind), previous -> this:
+  random pipeline per draw   7739 -> 5209  (-32.7%)
+  pipeline switch 25%        3389 -> 2242  (-33.8%)
+  one pipeline per pass      1966 -> 1279  (-34.9%)
+  pool/template/compute mix  3578 -> 2662  (-25.6%)
+Wall clock, min ns/draw on the same x86 machine: 726 -> 444, 280 -> 222,
+126 -> 95, 348 -> 276. Not measured on the device.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JhXcjJKF2XuMu51A3cumta
+---
+ src/amd/common/ac_cmdbuf.h            |   6 +-
+ src/amd/common/ac_descriptors.c       |   2 +-
+ src/amd/common/ac_gpu_info.c          |  49 ++
+ src/amd/common/ac_titan_regmap.h      |  54 +-
+ src/amd/common/ac_xclipse_log.h       |  22 +-
+ src/amd/common/radv_log_helper.c      |  41 +-
+ src/amd/common/radv_logcat.h          |   8 +
+ src/amd/vulkan/radv_cmd_buffer.c      | 781 ++++++++++++++++++++------
+ src/amd/vulkan/radv_cmd_buffer.h      |  27 +
+ src/amd/vulkan/radv_cp_dma.c          |  29 +-
+ src/amd/vulkan/radv_cp_dma.h          |  14 +
+ src/amd/vulkan/radv_descriptor_set.c  |  28 +
+ src/amd/vulkan/radv_descriptor_set.h  |   4 +
+ src/amd/vulkan/radv_descriptors.h     |  10 +-
+ src/amd/vulkan/radv_physical_device.c |  89 +++
+ src/amd/vulkan/radv_physical_device.h |  50 ++
+ src/amd/vulkan/radv_shader.c          |  51 +-
+ src/amd/vulkan/radv_shader.h          |  32 +-
+ 18 files changed, 1058 insertions(+), 239 deletions(-)
+
+diff --git a/src/amd/common/ac_cmdbuf.h b/src/amd/common/ac_cmdbuf.h
+index 98c1b48..b88c41a 100644
+--- a/src/amd/common/ac_cmdbuf.h
++++ b/src/amd/common/ac_cmdbuf.h
+@@ -339,10 +339,8 @@ struct ac_tracked_regs {
+       assert((reg) >= prefix_name##_REG_OFFSET && (reg) < prefix_name##_REG_END);         \
+       ac_cmdbuf_emit(PKT3(packet, num, 0) | PKT3_RESET_FILTER_CAM_S(reset_filter_cam));   \
+       /* Where a write becomes a dword offset: apply TITAN's map (no-op elsewhere). */     \
+-      ac_titan_check_run(prefix_name##_REG_OFFSET,                                         \
+-                         ((reg) - prefix_name##_REG_OFFSET) >> 2, (num));              \
+-      ac_cmdbuf_emit(ac_titan_remap_dw(prefix_name##_REG_OFFSET,                           \
+-                                       ((reg) - prefix_name##_REG_OFFSET) >> 2) |          \
++      ac_cmdbuf_emit(ac_titan_map_reg(prefix_name##_REG_OFFSET,                            \
++                                      ((reg) - prefix_name##_REG_OFFSET) >> 2, (num)) |    \
+                      ((idx) << 28));                                                       \
+    } while (0)
+ 
+diff --git a/src/amd/common/ac_descriptors.c b/src/amd/common/ac_descriptors.c
+index fa9c2f5..b8725e8 100644
+--- a/src/amd/common/ac_descriptors.c
++++ b/src/amd/common/ac_descriptors.c
+@@ -881,7 +881,7 @@ ac_set_mutable_tex_desc_fields(const struct radeon_info *info, const struct ac_m
+          desc[4] |= S_008F20_PITCH(surf->u.gfx9.epitch);
+       }
+ 
+-      if (info->gfx_level >= GFX10) {
++      if (info->gfx_level >= GFX10 && unlikely(RADV_LOG_ON())) {
+          RADV_LOGI("[TEX_DESC] va=0x%llx swizzle=%u sw_mode=%u surf_off=%llu pitch=%u uses_custom_pitch=%d is_linear=%d",
+                    (unsigned long long)va, swizzle, surf->u.gfx9.swizzle_mode,
+                    (unsigned long long)surf->u.gfx9.surf_offset,
+diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+index 6426f70..46449ad 100644
+--- a/src/amd/common/ac_gpu_info.c
++++ b/src/amd/common/ac_gpu_info.c
+@@ -154,6 +154,53 @@ ac_titan_mapovr_parse(void)
+                 i + 1, ac_titan_mapovr_n, ac_titan_mapovr_src[i], ac_titan_mapovr_dst[i]);
+ }
+ 
++/* See ac_titan_map_reg(). */
++uint8_t ac_titan_map_mode = AC_TITAN_MAP_OFF;
++uint16_t ac_titan_lut_ctx[AC_TITAN_LUT_DWORDS];
++uint16_t ac_titan_lut_sh[AC_TITAN_LUT_DWORDS];
++
++uint32_t
++ac_titan_map_reg_slow(uint32_t base, uint32_t dw, uint32_t num)
++{
++   ac_titan_check_run(base, dw, num);
++   return ac_titan_remap_dw(base, dw);
++}
++
++static int xclipse_knob_int(const char *env_name, const char *prop_name, const char **src_out);
++
++static void
++ac_titan_map_mode_update(void)
++{
++   const char *src = "default";
++   const int want = xclipse_knob_int("RADV_XCLIPSE_MAPFAST", "debug.radv_xclipse_mapfast", &src);
++   bool tables_ok = true;
++
++   for (uint32_t dw = 0; dw < AC_TITAN_LUT_DWORDS; dw++) {
++      ac_titan_lut_ctx[dw] = ac_titan_kmap_ctx(dw);
++      ac_titan_lut_sh[dw] = ac_titan_kmap_sh(dw);
++      tables_ok &= ac_titan_lut_ctx[dw] == ac_titan_kmap_ctx(dw) &&
++                   ac_titan_lut_sh[dw] == ac_titan_kmap_sh(dw);
++   }
++   /* Past the tables the fast path returns the offset itself: check the kernel map agrees. */
++   for (uint32_t dw = AC_TITAN_LUT_DWORDS; dw < AC_TITAN_CTX_DWORDS; dw++)
++      tables_ok &= ac_titan_kmap_ctx(dw) == dw;
++   for (uint32_t dw = AC_TITAN_LUT_DWORDS; dw < AC_TITAN_SH_DWORDS; dw++)
++      tables_ok &= ac_titan_kmap_sh(dw) == dw;
++
++   if (!ac_titan_regmap_active)
++      ac_titan_map_mode = AC_TITAN_MAP_OFF;
++   else if (want != 0 && tables_ok && ac_titan_kmap_level() >= 3 && ac_titan_mapovr_n == 0 &&
++            !ac_xclipse_runcheck())
++      ac_titan_map_mode = AC_TITAN_MAP_KMAP;
++   else
++      ac_titan_map_mode = AC_TITAN_MAP_SLOW;
++
++   if (ac_titan_regmap_active)
++      RADV_LOGI("[XCLIPSE] TITAN map path=%s (mapfast from %s, tables %s)",
++                ac_titan_map_mode == AC_TITAN_MAP_KMAP ? "fast" : "general", src,
++                tables_ok ? "ok" : "MISMATCH");
++}
++
+ void
+ ac_titan_regmap_set_level(uint32_t level)
+ {
+@@ -170,6 +217,8 @@ ac_titan_regmap_set_level(uint32_t level)
+       ac_titan_regmap_active = false;
+       ac_titan_regmap_level = 0;
+    }
++
++   ac_titan_map_mode_update();
+ }
+ 
+ #include "util/macros.h"
+diff --git a/src/amd/common/ac_titan_regmap.h b/src/amd/common/ac_titan_regmap.h
+index 53955c6..dd98176 100644
+--- a/src/amd/common/ac_titan_regmap.h
++++ b/src/amd/common/ac_titan_regmap.h
+@@ -386,11 +386,12 @@ ac_titan_sh_suppressed(uint32_t reg)
+ {
+    const uint32_t dw = (reg - SI_SH_REG_OFFSET) >> 2;
+ 
+-   if (!ac_titan_regmap_active || ac_titan_regmap_level < 2 || !ac_titan_regmap_suppress)
+-      return false;
+-   /* With the kernel's SH map both land on TITAN's own RSRC3_GS and RSRC4_GS. */
++   /* With the kernel's SH map both land on TITAN's own RSRC3_GS and RSRC4_GS. Tested first: it is
++    * the 540's case, and either test alone returns false. */
+    if (ac_titan_sh_cu_masks)
+       return false;
++   if (!ac_titan_regmap_active || ac_titan_regmap_level < 2 || !ac_titan_regmap_suppress)
++      return false;
+    return dw == 0x087 || dw == 0x081;
+ }
+ 
+@@ -477,6 +478,53 @@ ac_titan_check_run(uint32_t base, uint32_t dw, uint32_t num)
+       }
+    }
+ }
++
++/* Every register write of every command buffer maps through ac_titan_map_reg(). The general path
++ * above reads several knobs per write (active, the override list, the kernel-map level, the run
++ * checker), about 10 instructions per write even when the offset is a constant. In a given process
++ * they always resolve the same way, so ac_titan_regmap_set_level() folds them into one mode byte:
++ *
++ *   OFF   not TITAN: identity (what the general path returns when inactive)
++ *   KMAP  TITAN, kernel map in all three spaces, no override, no run checker: the kernel map alone,
++ *         folded for a constant offset, one table load otherwise
++ *   SLOW  anything else: the general path, unchanged
++ *
++ * The tables are filled from ac_titan_kmap_ctx()/ac_titan_kmap_sh() themselves at init, so KMAP
++ * returns what the general path returns for every offset. RADV_XCLIPSE_MAPFAST=0
++ * (debug.radv_xclipse_mapfast) forces SLOW for A/B. */
++#define AC_TITAN_MAP_OFF  0
++#define AC_TITAN_MAP_KMAP 1
++#define AC_TITAN_MAP_SLOW 2
++#define AC_TITAN_LUT_DWORDS 0x400
++extern uint8_t ac_titan_map_mode;
++extern uint16_t ac_titan_lut_ctx[AC_TITAN_LUT_DWORDS];
++extern uint16_t ac_titan_lut_sh[AC_TITAN_LUT_DWORDS];
++uint32_t ac_titan_map_reg_slow(uint32_t base, uint32_t dw, uint32_t num);
++
++static inline uint32_t
++ac_titan_map_reg(uint32_t base, uint32_t dw, uint32_t num)
++{
++   const uint8_t mode = ac_titan_map_mode;
++
++   if (__builtin_expect(mode == AC_TITAN_MAP_KMAP, 1)) {
++      if (base == SI_CONTEXT_REG_OFFSET) {
++         if (__builtin_constant_p(dw))
++            return ac_titan_kmap_ctx(dw);
++         return dw < AC_TITAN_LUT_DWORDS ? ac_titan_lut_ctx[dw] : dw;
++      }
++      if (base == SI_SH_REG_OFFSET) {
++         if (__builtin_constant_p(dw))
++            return ac_titan_kmap_sh(dw);
++         return dw < AC_TITAN_LUT_DWORDS ? ac_titan_lut_sh[dw] : dw;
++      }
++      if (base == CIK_UCONFIG_REG_OFFSET)
++         return ac_titan_kmap_ucfg(dw);
++      return dw;
++   }
++   if (mode == AC_TITAN_MAP_OFF)
++      return dw;
++   return ac_titan_map_reg_slow(base, dw, num);
++}
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/amd/common/ac_xclipse_log.h b/src/amd/common/ac_xclipse_log.h
+index c12f0cd..ba7d8f2 100644
+--- a/src/amd/common/ac_xclipse_log.h
++++ b/src/amd/common/ac_xclipse_log.h
+@@ -22,6 +22,26 @@ extern "C" {
+ 
+ int ac_xclipse_log_level(void);
+ 
++/* The off state of the switch, kept by radv_log_helper.c: quiet is 1 while the env var is unset and
++ * the property reads 0, calls counts the tests made in that state (the property is re-read when its
++ * low 12 bits are 0). */
++extern int ac_xclipse_log_quiet;
++extern unsigned ac_xclipse_log_calls;
++int ac_xclipse_log_poll_prop(void);
++
++/* ac_xclipse_log_level(), with the off state tested inline: the hot paths (once per draw) pay a load,
++ * an increment and a branch instead of a call. Same result and same property polling. */
++static inline int
++ac_xclipse_log_level_fast(void)
++{
++   if (__builtin_expect(ac_xclipse_log_quiet, 1)) {
++      if (ac_xclipse_log_calls++ & 0xfff)
++         return 0;
++      return ac_xclipse_log_poll_prop();
++   }
++   return ac_xclipse_log_level();
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+@@ -32,7 +52,7 @@ int ac_xclipse_log_level(void);
+ 
+ /* __android_log_print, but free while the level is 0: the arguments are not even evaluated. */
+ #define AC_XCLIPSE_LOGP(prio, tag, ...)                                                            \
+-   ((void)(((prio) >= ANDROID_LOG_ERROR || ac_xclipse_log_level() >= 1)                           \
++   ((void)(((prio) >= ANDROID_LOG_ERROR || ac_xclipse_log_level_fast() >= 1)                           \
+               ? __android_log_print((prio), (tag), __VA_ARGS__)                                    \
+               : 0))
+ #endif
+diff --git a/src/amd/common/radv_log_helper.c b/src/amd/common/radv_log_helper.c
+index 985a215..6b0496b 100644
+--- a/src/amd/common/radv_log_helper.c
++++ b/src/amd/common/radv_log_helper.c
+@@ -11,38 +11,51 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
++static int log_prop_level;
++static int env_level = -2; /* -2 = not read yet, -1 = env unset */
++
++/* Shared with ac_xclipse_log_level_fast() (ac_xclipse_log.h). */
++int ac_xclipse_log_quiet;
++unsigned ac_xclipse_log_calls;
++
++/* The property read, out of line: its buffer would otherwise give every call of the hot path
++ * a stack frame and a stack-protector check (it is tested once per draw). */
++__attribute__((noinline)) int
++ac_xclipse_log_poll_prop(void)
++{
++   char v[PROP_VALUE_MAX] = {0};
++   if (__system_property_get("debug.radv_xclipse_log", v) > 0 && v[0]) {
++      const int l = atoi(v);
++      log_prop_level = l > 0 ? l : 0;
++   }
++   ac_xclipse_log_quiet = env_level == -1 && log_prop_level == 0;
++   return log_prop_level;
++}
++
+ /* The single Xclipse log switch -- levels and rationale in ac_xclipse_log.h. */
+ int
+ ac_xclipse_log_level(void)
+ {
+-   static int env_level = -2; /* -2 = not read yet, -1 = env unset */
+-   static int prop_level;
+-   static unsigned poll;
+-
+    if (env_level == -2) {
+       const char *e = getenv("RADV_XCLIPSE_LOG");
+       int v = (e && e[0]) ? atoi(e) : -1;
+       env_level = v < -1 ? 0 : v;
++      ac_xclipse_log_quiet = env_level == -1 && log_prop_level == 0;
+    }
+    if (env_level >= 0)
+       return env_level;
+-   if (prop_level > 0)
+-      return prop_level;
++   if (log_prop_level > 0)
++      return log_prop_level;
+    /* Off, the default: re-read the property on 1 call in 4096. The rest cost one increment. */
+-   if (poll++ & 0xfff)
++   if (ac_xclipse_log_calls++ & 0xfff)
+       return 0;
+-   char v[PROP_VALUE_MAX] = {0};
+-   if (__system_property_get("debug.radv_xclipse_log", v) > 0 && v[0]) {
+-      const int l = atoi(v);
+-      prop_level = l > 0 ? l : 0;
+-   }
+-   return prop_level;
++   return ac_xclipse_log_poll_prop();
+ }
+ 
+ /* The verbose bring-up trace (RADV_LOGI and friends): debug.radv_xclipse_log level 2. */
+ __attribute__((used, visibility("default")))
+ void radv_log_msg(const char *fmt, ...) {
+-   if (ac_xclipse_log_level() < 2)
++   if (ac_xclipse_log_level_fast() < 2)
+       return;
+    char buf[512];
+    va_list ap;
+diff --git a/src/amd/common/radv_logcat.h b/src/amd/common/radv_logcat.h
+index fa09b87..159e55e 100644
+--- a/src/amd/common/radv_logcat.h
++++ b/src/amd/common/radv_logcat.h
+@@ -10,11 +10,14 @@
+ #ifndef RADV_LOGCAT_H
+ #define RADV_LOGCAT_H
+ 
++#include "ac_xclipse_log.h"
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
+ void radv_log_msg(const char *fmt, ...);
++int ac_xclipse_log_level(void);
+ 
+ #ifdef __cplusplus
+ }
+@@ -25,4 +28,9 @@ void radv_log_msg(const char *fmt, ...);
+ #define RADV_LOGW(fmt, ...) radv_log_msg(fmt, ##__VA_ARGS__)
+ #define RADV_LOGD(fmt, ...) radv_log_msg(fmt, ##__VA_ARGS__)
+ 
++/* True when the trace above prints (level 2). Hot paths (per draw, per dispatch, per view) test it
++ * first so that, at the default level 0, the arguments are not even evaluated: radv_log_msg makes
++ * the same test, so what is printed does not change. */
++#define RADV_LOG_ON() (ac_xclipse_log_level_fast() >= 2)
++
+ #endif /* RADV_LOGCAT_H */
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index 703f1cf..cb2953b 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -1403,6 +1403,7 @@ radv_create_cmd_buffer(struct vk_command_pool *pool, VkCommandBufferLevel level,
+    }
+ 
+    cmd_buffer->qf = vk_queue_to_radv(pdev, pool->queue_family_index);
++   cmd_buffer->upload.line_size = pdev->info.gfx_level >= GFX10 ? 64 : 32;
+    cmd_buffer->is_mec = pdev->info.gfx_level >= GFX7 && cmd_buffer->qf == RADV_QUEUE_COMPUTE;
+ 
+    if (cmd_buffer->qf != RADV_QUEUE_SPARSE) {
+@@ -1581,21 +1582,21 @@ radv_cmd_buffer_resize_upload_buf(struct radv_cmd_buffer *cmd_buffer, uint64_t m
+    return true;
+ }
+ 
+-bool
+-radv_cmd_buffer_upload_alloc_aligned(struct radv_cmd_buffer *cmd_buffer, unsigned size, unsigned alignment,
+-                                     unsigned *out_offset, void **ptr)
++/* The allocation itself. The per-draw callers of this file (push descriptors, vertex buffer descriptors,
++ * push constants, dynamic descriptors) inline it, which folds the constant alignment and shares the
++ * device/info loads with the caller; the exported functions below are the same code. */
++static ALWAYS_INLINE bool
++radv_upload_alloc(struct radv_cmd_buffer *cmd_buffer, unsigned size, unsigned alignment, unsigned *out_offset,
++                  void **ptr)
+ {
+    assert(size % 4 == 0);
+ 
+-   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+-   const struct radv_physical_device *pdev = radv_device_physical(device);
+-   const struct radeon_info *gpu_info = &pdev->info;
+-
+    /* Align to the scalar cache line size if it results in this allocation
+-    * being placed in less of them.
++    * being placed in less of them. The size (64 from GFX10, else 32) is set at creation: one load
++    * instead of the cmd_buffer -> device -> physical device chain on every allocation.
+     */
+    unsigned offset = cmd_buffer->upload.offset;
+-   unsigned line_size = gpu_info->gfx_level >= GFX10 ? 64 : 32;
++   unsigned line_size = cmd_buffer->upload.line_size;
+    unsigned gap = align(offset, line_size) - offset;
+    if ((size & (line_size - 1)) > gap)
+       offset = align(offset, line_size);
+@@ -1616,10 +1617,17 @@ radv_cmd_buffer_upload_alloc_aligned(struct radv_cmd_buffer *cmd_buffer, unsigne
+    return true;
+ }
+ 
++bool
++radv_cmd_buffer_upload_alloc_aligned(struct radv_cmd_buffer *cmd_buffer, unsigned size, unsigned alignment,
++                                     unsigned *out_offset, void **ptr)
++{
++   return radv_upload_alloc(cmd_buffer, size, alignment, out_offset, ptr);
++}
++
+ bool
+ radv_cmd_buffer_upload_alloc(struct radv_cmd_buffer *cmd_buffer, unsigned size, unsigned *out_offset, void **ptr)
+ {
+-   return radv_cmd_buffer_upload_alloc_aligned(cmd_buffer, size, 0, out_offset, ptr);
++   return radv_upload_alloc(cmd_buffer, size, 0, out_offset, ptr);
+ }
+ 
+ bool
+@@ -2247,18 +2255,23 @@ radv_save_ps_epilog(struct radv_cmd_buffer *cmd_buffer, const struct radv_shader
+    radv_cs_write_data(device, cmd_buffer->cs, V_371_MICRO_ENGINE, va, 2, data, false);
+ }
+ 
+-void
+-radv_set_descriptor_set(struct radv_cmd_buffer *cmd_buffer, VkPipelineBindPoint bind_point,
+-                        struct radv_descriptor_set *set, unsigned idx)
++static ALWAYS_INLINE void
++radv_set_descriptor_set_inline(struct radv_descriptor_state *descriptors_state, struct radv_descriptor_set *set,
++                               unsigned idx)
+ {
+-   struct radv_descriptor_state *descriptors_state = radv_get_descriptors_state(cmd_buffer, bind_point);
+-
+    descriptors_state->sets[idx] = set;
+ 
+    descriptors_state->valid |= (1u << idx); /* active descriptors */
+    descriptors_state->dirty |= (1u << idx);
+ }
+ 
++void
++radv_set_descriptor_set(struct radv_cmd_buffer *cmd_buffer, VkPipelineBindPoint bind_point,
++                        struct radv_descriptor_set *set, unsigned idx)
++{
++   radv_set_descriptor_set_inline(radv_get_descriptors_state(cmd_buffer, bind_point), set, idx);
++}
++
+ static void
+ radv_save_descriptors(struct radv_cmd_buffer *cmd_buffer, VkPipelineBindPoint bind_point)
+ {
+@@ -2277,7 +2290,7 @@ radv_save_descriptors(struct radv_cmd_buffer *cmd_buffer, VkPipelineBindPoint bi
+    radv_cs_write_data(device, cmd_buffer->cs, V_371_MICRO_ENGINE, va, MAX_SETS * 2, data, false);
+ }
+ 
+-static void
++static ALWAYS_INLINE void
+ radv_emit_userdata_address(const struct radv_device *device, struct radv_cmd_stream *cs,
+                            const struct radv_shader *shader, int idx, uint64_t va)
+ {
+@@ -2296,6 +2309,22 @@ radv_emit_userdata_address(const struct radv_device *device, struct radv_cmd_str
+    radeon_end();
+ }
+ 
++/* The lowest run of consecutive set bits of *mask: its first bit and length, then cleared from *mask.
++ * Same result as u_bit_scan_consecutive_range() for every non-zero mask (0xffffffff included) without
++ * its special case: adding the lowest set bit carries through the run, so mask & (mask + lowest) is the
++ * mask without the run. */
++static ALWAYS_INLINE void
++radv_scan_set_range(uint32_t *mask, int *start, int *count)
++{
++   const uint32_t m = *mask;
++   const uint32_t rest = m & (m + (m & -m));
++   const uint32_t run = m ^ rest;
++
++   *start = __builtin_ctz(run);
++   *count = 32 - __builtin_clz(run) - *start;
++   *mask = rest;
++}
++
+ static uint64_t
+ radv_descriptor_get_va(const struct radv_descriptor_state *descriptors_state, unsigned set_idx)
+ {
+@@ -2311,16 +2340,20 @@ radv_descriptor_get_va(const struct radv_descriptor_state *descriptors_state, un
+    return va;
+ }
+ 
+-static void
+-radv_emit_descriptors_per_stage(const struct radv_device *device, struct radv_cmd_stream *cs,
+-                                const struct radv_shader *shader, const struct radv_descriptor_state *descriptors_state)
++/* dirty_valid is descriptors_state->dirty & valid and gfx12 is gfx_level >= GFX12, passed in so a
++ * multi-stage flush loads them once: the packet stores could alias the state, the compiler reloads
++ * them otherwise. */
++static ALWAYS_INLINE void
++radv_emit_descriptors_per_stage_masked(const struct radv_physical_device *pdev, struct radv_cmd_stream *cs,
++                                       const struct radv_shader *shader,
++                                       const struct radv_descriptor_state *descriptors_state, uint32_t dirty_valid,
++                                       bool gfx12)
+ {
+-   const struct radv_physical_device *pdev = radv_device_physical(device);
+    const uint32_t indirect_descriptors_offset = radv_get_user_sgpr_loc(shader, AC_UD_INDIRECT_DESCRIPTORS);
+ 
+    if (indirect_descriptors_offset) {
+       radeon_begin(cs);
+-      if (pdev->info.gfx_level >= GFX12) {
++      if (gfx12) {
+          gfx12_push_32bit_pointer(indirect_descriptors_offset, descriptors_state->indirect_descriptor_sets_va,
+                                   &pdev->info);
+       } else {
+@@ -2331,9 +2364,7 @@ radv_emit_descriptors_per_stage(const struct radv_device *device, struct radv_cm
+    } else {
+       const struct radv_userdata_locations *locs = &shader->info.user_sgprs_locs;
+       const uint32_t sh_base = shader->info.user_data_0;
+-      unsigned mask = locs->descriptor_sets_enabled;
+-
+-      mask &= descriptors_state->dirty & descriptors_state->valid;
++      unsigned mask = locs->descriptor_sets_enabled & dirty_valid;
+ 
+       while (mask) {
+          int start, count;
+@@ -2344,7 +2375,7 @@ radv_emit_descriptors_per_stage(const struct radv_device *device, struct radv_cm
+          const unsigned sh_offset = sh_base + loc->sgpr_idx * 4;
+ 
+          radeon_begin(cs);
+-         if (pdev->info.gfx_level >= GFX12) {
++         if (gfx12) {
+             for (int i = 0; i < count; i++) {
+                const uint64_t va = radv_descriptor_get_va(descriptors_state, start + i);
+ 
+@@ -2364,6 +2395,17 @@ radv_emit_descriptors_per_stage(const struct radv_device *device, struct radv_cm
+    }
+ }
+ 
++static ALWAYS_INLINE void
++radv_emit_descriptors_per_stage(const struct radv_device *device, struct radv_cmd_stream *cs,
++                                const struct radv_shader *shader, const struct radv_descriptor_state *descriptors_state)
++{
++   const struct radv_physical_device *pdev = radv_device_physical(device);
++
++   radv_emit_descriptors_per_stage_masked(pdev, cs, shader, descriptors_state,
++                                          descriptors_state->dirty & descriptors_state->valid,
++                                          pdev->info.gfx_level >= GFX12);
++}
++
+ static unsigned
+ radv_get_vgt_outprim_type(const struct radv_cmd_buffer *cmd_buffer)
+ {
+@@ -2714,7 +2756,7 @@ radv_gfx10_compute_bin_size(struct radv_cmd_buffer *cmd_buffer)
+    }
+ 
+    /* Xclipse: the vendor bins at the computed size; small chips need bins below 128x128. */
+-   const struct ac_xclipse_pbb *xpbb = ac_xclipse_pbb(&pdev->info);
++   const struct ac_xclipse_pbb *xpbb = pdev->xclipse_pbb;
+    if (xpbb && !xpbb->bin_size) {
+       extent.width = MAX2(extent.width, 32);
+       extent.height = MAX2(extent.height, 32);
+@@ -3080,7 +3122,7 @@ radv_get_binning_state(struct radv_cmd_buffer *cmd_buffer)
+       unsigned persistent_states = settings->persistent_states_per_bin;
+ 
+       /* Xclipse: bin size and states as the vendor programs them on this chip. */
+-      const struct ac_xclipse_pbb *xpbb = ac_xclipse_pbb(&pdev->info);
++      const struct ac_xclipse_pbb *xpbb = pdev->xclipse_pbb;
+       if (xpbb) {
+          if (xpbb->bin_size)
+             bin_size.width = bin_size.height = xpbb->bin_size;
+@@ -3148,6 +3190,13 @@ radv_emit_graphics_prefetch(struct radv_cmd_buffer *cmd_buffer, bool first_stage
+    if (first_stage_only)
+       mask &= RADV_PREFETCH_VS | RADV_PREFETCH_MS;
+ 
++   /* Xclipse without CP DMA prefetch: every radv_cs_cp_dma_prefetch() below would return at once.
++    * Clear the same bits without the calls. */
++   if (radv_cp_dma_prefetch_off(radv_device_physical(radv_cmd_buffer_device(cmd_buffer)))) {
++      state->prefetch_L2_mask &= ~mask;
++      return;
++   }
++
+    if (mask & RADV_PREFETCH_VS)
+       radv_emit_shader_prefetch(cmd_buffer, cmd_buffer->state.shaders[MESA_SHADER_VERTEX]);
+ 
+@@ -3307,13 +3356,15 @@ radv_emit_compute_shader(const struct radv_physical_device *pdev, struct radv_cm
+ {
+    uint64_t va = radv_shader_get_va(shader);
+ 
+-   RADV_LOGI("[EMIT_CS] va=0x%llx pgm_lo=0x%08x pgm_hi=0x%08x code_size=%u rsrc1=0x%08x rsrc2=0x%08x rsrc3=0x%08x",
+-             (unsigned long long)va, (uint32_t)(va >> 8), S_00B834_DATA(va >> 40), shader->code_size,
+-             shader->config.rsrc1, shader->config.rsrc2, shader->config.rsrc3);
+-   RADV_LOGI("[EMIT_CS] num_thread_x=0x%08x y=0x%08x z=0x%08x res_limits=0x%08x wave_size=%u",
+-             shader->regs.cs.compute_num_thread_x, shader->regs.cs.compute_num_thread_y,
+-             shader->regs.cs.compute_num_thread_z, shader->regs.cs.compute_resource_limits,
+-             shader->info.wave_size);
++   if (unlikely(RADV_LOG_ON())) {
++      RADV_LOGI("[EMIT_CS] va=0x%llx pgm_lo=0x%08x pgm_hi=0x%08x code_size=%u rsrc1=0x%08x rsrc2=0x%08x rsrc3=0x%08x",
++                (unsigned long long)va, (uint32_t)(va >> 8), S_00B834_DATA(va >> 40), shader->code_size,
++                shader->config.rsrc1, shader->config.rsrc2, shader->config.rsrc3);
++      RADV_LOGI("[EMIT_CS] num_thread_x=0x%08x y=0x%08x z=0x%08x res_limits=0x%08x wave_size=%u",
++                shader->regs.cs.compute_num_thread_x, shader->regs.cs.compute_num_thread_y,
++                shader->regs.cs.compute_num_thread_z, shader->regs.cs.compute_resource_limits,
++                shader->info.wave_size);
++   }
+ 
+    radeon_begin(cs);
+    if (pdev->info.gfx_level >= GFX12) {
+@@ -6725,6 +6776,25 @@ radv_instance_rate_prolog_index(unsigned num_attributes, uint32_t instance_rate_
+    return start_index + offset_from_start_index + first;
+ }
+ 
++static_assert(sizeof(((struct radv_vs_prolog_key *)0)->formats) == 4 * sizeof(uint64_t), "formats hashed as 4 words");
++
++/* Set index for vs_prolog_memo. Any function of the key is correct (a hit compares the whole key);
++ * this one only mixes the fields that tell prologs apart, in a few instructions. formats[] is zero
++ * outside misaligned_mask, which the hash also takes. */
++static inline uint32_t
++radv_vs_prolog_key_memo_hash(const struct radv_vs_prolog_key *key)
++{
++   uint64_t f[4];
++   memcpy(f, key->formats, sizeof(f));
++
++   uint64_t h = ((uint64_t)key->misaligned_mask << 32 | key->instance_rate_inputs) * 0x9e3779b97f4a7c15ull;
++   h ^= ((uint64_t)key->num_attributes << 32 | (key->unaligned_mask ^ key->alpha_adjust_lo ^ key->nontrivial_divisors)) *
++        0xff51afd7ed558ccdull;
++   h ^= (f[0] ^ f[1] ^ f[2] ^ f[3]) * 0xc4ceb9fe1a85ec53ull;
++   h ^= (uint64_t)key->next_stage << 3 | (uint64_t)key->as_ls << 2 | (uint64_t)key->is_ngg << 1 | key->wave32;
++   return (uint32_t)(h >> 32) ^ (uint32_t)h;
++}
++
+ static struct radv_shader_part *
+ lookup_vs_prolog(struct radv_cmd_buffer *cmd_buffer, const struct radv_shader *vs_shader, uint32_t *nontrivial_divisors)
+ {
+@@ -6815,7 +6885,27 @@ lookup_vs_prolog(struct radv_cmd_buffer *cmd_buffer, const struct radv_shader *v
+       key.next_stage = vs_shader->info.stage;
+    }
+ 
+-   return radv_shader_part_cache_get(device, &device->vs_prologs, &cmd_buffer->vs_prologs, &key);
++   const uint32_t memo_hash = radv_vs_prolog_key_memo_hash(&key);
++   struct radv_vs_prolog_memo_entry *memo_set = cmd_buffer->vs_prolog_memo[memo_hash % RADV_VS_PROLOG_MEMO_SETS];
++   if (memo_set[0].part && memo_set[0].hash == memo_hash && !memcmp(&memo_set[0].key, &key, sizeof(key)))
++      return memo_set[0].part;
++   if (memo_set[1].part && memo_set[1].hash == memo_hash && !memcmp(&memo_set[1].key, &key, sizeof(key))) {
++      const struct radv_vs_prolog_memo_entry hit = memo_set[1];
++      memo_set[1] = memo_set[0];
++      memo_set[0] = hit;
++      return hit.part;
++   }
++
++   struct radv_shader_part *part =
++      radv_shader_part_cache_get(device, &device->vs_prologs, &cmd_buffer->vs_prologs, &key);
++
++   if (part) {
++      memo_set[1] = memo_set[0];
++      memo_set[0].key = key;
++      memo_set[0].hash = memo_hash;
++      memo_set[0].part = part;
++   }
++   return part;
+ }
+ 
+ static void
+@@ -6908,7 +6998,7 @@ emit_prolog_inputs(struct radv_cmd_buffer *cmd_buffer, const struct radv_shader
+       unsigned inputs_offset;
+       uint32_t *inputs;
+       unsigned size = 8 + util_bitcount(nontrivial_divisors) * 8;
+-      if (!radv_cmd_buffer_upload_alloc(cmd_buffer, size, &inputs_offset, (void **)&inputs))
++      if (!radv_upload_alloc(cmd_buffer, size, 0, &inputs_offset, (void **)&inputs))
+          return;
+ 
+       *(inputs++) = input_va;
+@@ -7050,6 +7140,77 @@ radv_is_dual_src_enabled(const struct radv_dynamic_state *dynamic_state)
+    return dynamic_state->blend_eq.mrt0_is_dual_src && !!(dynamic_state->color_blend_enable & 1u);
+ }
+ 
++/* PS epilog memo (RADV_XCLIPSE_EPIMEMO / debug.radv_xclipse_epimemo, default on, 0 = off).
++ *
++ * With graphics pipeline libraries the fragment shader has no colour exports of its own: every
++ * pipeline bind (and every blend/write-mask/attachment change) makes the next draw rebuild the
++ * epilog key -- format descriptions, SPI colour formats, NaN/int clamps per attachment -- and hash
++ * it into the shader part cache. The key is a pure function of radv_ps_epilog_state (plus device
++ * constants), and the cache returns the same part for the same key, so remembering
++ * state -> part per command buffer returns exactly what the full lookup would.
++ */
++static int
++radv_xclipse_epilog_memo(void)
++{
++   static int cached = -1;
++   if (cached < 0) {
++      int on = 1;
++      const char *e = getenv("RADV_XCLIPSE_EPIMEMO");
++      if (e && e[0]) {
++         on = atoi(e) != 0;
++      }
++#if DETECT_OS_ANDROID
++      else {
++         char v[PROP_VALUE_MAX] = {0};
++         if (__system_property_get("debug.radv_xclipse_epimemo", v) > 0 && v[0])
++            on = atoi(v) != 0;
++      }
++#endif
++      cached = on;
++      RADV_LOGI("[XCLIPSE] epilog memo = %d", cached);
++   }
++   return cached;
++}
++
++static_assert(sizeof(struct radv_ps_epilog_state) == 68, "hashed and compared as 8 x 64 + 32 bits");
++
++/* The state as 8 64-bit words and a 32-bit tail (memcpy: no alignment or aliasing assumption). */
++struct radv_ps_epilog_state_words {
++   uint64_t w[8];
++   uint32_t t;
++};
++
++static ALWAYS_INLINE void
++radv_ps_epilog_state_load(const struct radv_ps_epilog_state *state, struct radv_ps_epilog_state_words *s)
++{
++   memcpy(s->w, state, 64);
++   memcpy(&s->t, (const uint8_t *)state + 64, 4);
++}
++
++/* Four independent multiply lanes (the CPU runs them in parallel) instead of a chain of 17 dependent
++ * multiplies. The high half of each product depends on every bit of its lane, the fold mixes it into
++ * the low bits that pick the set. */
++static ALWAYS_INLINE uint32_t
++radv_ps_epilog_state_hash(const struct radv_ps_epilog_state_words *s)
++{
++   const uint64_t h = (s->w[0] ^ s->w[4]) * 0x9e3779b97f4a7c15ull + (s->w[1] ^ s->w[5]) * 0xff51afd7ed558ccdull +
++                      (s->w[2] ^ s->w[6]) * 0xc4ceb9fe1a85ec53ull +
++                      (s->w[3] ^ s->w[7] ^ ((uint64_t)s->t << 32)) * 0x94d049bb133111ebull;
++   return (uint32_t)(h >> 32) ^ (uint32_t)h;
++}
++
++/* Same answer as !memcmp(entry, s, 68). */
++static ALWAYS_INLINE bool
++radv_ps_epilog_state_equal(const struct radv_ps_epilog_state *entry, const struct radv_ps_epilog_state_words *s)
++{
++   struct radv_ps_epilog_state_words e;
++   radv_ps_epilog_state_load(entry, &e);
++   uint64_t diff = e.t ^ s->t;
++   for (unsigned i = 0; i < 8; i++)
++      diff |= e.w[i] ^ s->w[i];
++   return !diff;
++}
++
+ static struct radv_shader_part *
+ lookup_ps_epilog(struct radv_cmd_buffer *cmd_buffer)
+ {
+@@ -7058,9 +7219,11 @@ lookup_ps_epilog(struct radv_cmd_buffer *cmd_buffer)
+    const struct radv_shader *ps = cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT];
+    const struct radv_rendering_state *render = &cmd_buffer->state.render;
+    const struct radv_dynamic_state *d = &cmd_buffer->state.dynamic;
+-   struct radv_ps_epilog_state state = {0};
++   struct radv_ps_epilog_state state;
+    uint8_t color_remap[MAX_RTS];
+ 
++   /* memset, not = {0}: the memo hashes and compares the padding too. */
++   memset(&state, 0, sizeof(state));
+    memset(color_remap, MESA_VK_ATTACHMENT_UNUSED, sizeof(color_remap));
+ 
+    state.color_attachment_count = render->color_att_count;
+@@ -7129,6 +7292,24 @@ lookup_ps_epilog(struct radv_cmd_buffer *cmd_buffer)
+       }
+    }
+ 
++   const bool memo = radv_xclipse_epilog_memo();
++   struct radv_ps_epilog_memo_entry *memo_set = NULL;
++   uint32_t memo_hash = 0;
++   if (memo) {
++      struct radv_ps_epilog_state_words words;
++      radv_ps_epilog_state_load(&state, &words);
++      memo_hash = radv_ps_epilog_state_hash(&words);
++      memo_set = cmd_buffer->ps_epilog_memo[memo_hash % RADV_PS_EPILOG_MEMO_SETS];
++      if (memo_set[0].part && memo_set[0].hash == memo_hash && radv_ps_epilog_state_equal(&memo_set[0].state, &words))
++         return memo_set[0].part;
++      if (memo_set[1].part && memo_set[1].hash == memo_hash && radv_ps_epilog_state_equal(&memo_set[1].state, &words)) {
++         const struct radv_ps_epilog_memo_entry hit = memo_set[1];
++         memo_set[1] = memo_set[0];
++         memo_set[0] = hit;
++         return hit.part;
++      }
++   }
++
+    struct radv_ps_epilog_key key = radv_generate_ps_epilog_key(&device->compiler_info, &state);
+ 
+    /* Adjust the remapping for alpha-to-coverage without any color attachment and dual-source
+@@ -7156,17 +7337,28 @@ lookup_ps_epilog(struct radv_cmd_buffer *cmd_buffer)
+       key.spi_shader_col_format &= colors_written;
+    }
+ 
+-   return radv_shader_part_cache_get(device, &device->ps_epilogs, &cmd_buffer->ps_epilogs, &key);
++   struct radv_shader_part *part =
++      radv_shader_part_cache_get(device, &device->ps_epilogs, &cmd_buffer->ps_epilogs, &key);
++
++   if (memo && part) {
++      memo_set[1] = memo_set[0];
++      memo_set[0].state = state;
++      memo_set[0].hash = memo_hash;
++      memo_set[0].part = part;
++   }
++   return part;
+ }
+ 
+-static void
++static ALWAYS_INLINE void
+ radv_flush_push_descriptors(struct radv_cmd_buffer *cmd_buffer, struct radv_descriptor_state *descriptors_state)
+ {
+    struct radv_descriptor_set *set = (struct radv_descriptor_set *)&descriptors_state->push_set.set;
+    unsigned bo_offset;
++   void *ptr;
+ 
+-   if (!radv_cmd_buffer_upload_data(cmd_buffer, set->header.size, set->header.mapped_ptr, &bo_offset))
++   if (!radv_upload_alloc(cmd_buffer, set->header.size, 0, &bo_offset, &ptr))
+       return;
++   memcpy(ptr, set->header.mapped_ptr, set->header.size);
+ 
+    set->header.va = radv_buffer_get_va(cmd_buffer->upload.upload_bo);
+    set->header.va += bo_offset;
+@@ -7215,13 +7407,70 @@ radv_flush_descriptors(struct radv_cmd_buffer *cmd_buffer, VkShaderStageFlags st
+ 
+       radv_emit_descriptors_per_stage(device, cs, compute_shader, descriptors_state);
+    } else {
+-      radv_foreach_stage (stage, stages & ~VK_SHADER_STAGE_TASK_BIT_EXT) {
+-         radv_emit_descriptors_per_stage(device, cs, cmd_buffer->state.shaders[stage], descriptors_state);
++      const struct radv_physical_device *pdev = radv_device_physical(device);
++      const uint32_t dirty_valid = descriptors_state->dirty & descriptors_state->valid;
++      const bool gfx12 = pdev->info.gfx_level >= GFX12;
++
++      if (!gfx12) {
++         /* All stages in one packet stream: cdw/buf stay in registers instead of being stored and
++          * reloaded for every range of every stage. Same packets in the same order as the per-stage
++          * helper. */
++         const uint8_t regs_key = RADV_DESC_SET_REGS_VALID | ac_titan_map_mode;
++
++         radeon_begin(cs);
++         radv_foreach_stage (stage, stages & ~VK_SHADER_STAGE_TASK_BIT_EXT) {
++            const struct radv_shader *shader = cmd_buffer->state.shaders[stage];
++
++            /* Same packets as below, the offset dwords taken from the shader. */
++            if (likely(shader->desc_set_regs_key == regs_key)) {
++               uint32_t mask = shader->desc_sets_enabled & dirty_valid;
++
++               while (mask) {
++                  int start, count;
++
++                  radv_scan_set_range(&mask, &start, &count);
++
++                  radeon_emit(PKT3(PKT3_SET_SH_REG, count, 0));
++                  radeon_emit(shader->desc_set_reg[start]);
++                  for (int i = 0; i < count; i++)
++                     radeon_emit(radv_descriptor_get_va(descriptors_state, start + i));
++               }
++               continue;
++            }
++
++            const uint32_t indirect_descriptors_offset = radv_get_user_sgpr_loc(shader, AC_UD_INDIRECT_DESCRIPTORS);
++
++            if (indirect_descriptors_offset) {
++               radeon_emit_32bit_pointer(indirect_descriptors_offset, descriptors_state->indirect_descriptor_sets_va,
++                                         &pdev->info);
++               continue;
++            }
++
++            const struct radv_userdata_locations *locs = &shader->info.user_sgprs_locs;
++            const uint32_t sh_base = shader->info.user_data_0;
++            uint32_t mask = locs->descriptor_sets_enabled & dirty_valid;
++
++            while (mask) {
++               int start, count;
++
++               radv_scan_set_range(&mask, &start, &count);
++
++               radeon_set_sh_reg_seq(sh_base + locs->descriptor_sets[start].sgpr_idx * 4, count);
++               for (int i = 0; i < count; i++)
++                  radeon_emit(radv_descriptor_get_va(descriptors_state, start + i));
++            }
++         }
++         radeon_end();
++      } else {
++         radv_foreach_stage (stage, stages & ~VK_SHADER_STAGE_TASK_BIT_EXT) {
++            radv_emit_descriptors_per_stage_masked(pdev, cs, cmd_buffer->state.shaders[stage], descriptors_state,
++                                                   dirty_valid, gfx12);
++         }
+       }
+ 
+       if (stages & VK_SHADER_STAGE_TASK_BIT_EXT) {
+-         radv_emit_descriptors_per_stage(device, cmd_buffer->gang.cs, cmd_buffer->state.shaders[MESA_SHADER_TASK],
+-                                         descriptors_state);
++         radv_emit_descriptors_per_stage_masked(pdev, cmd_buffer->gang.cs, cmd_buffer->state.shaders[MESA_SHADER_TASK],
++                                                descriptors_state, dirty_valid, gfx12);
+       }
+    }
+ 
+@@ -7361,7 +7610,7 @@ radv_upload_push_constants(struct radv_cmd_buffer *cmd_buffer, const struct radv
+    unsigned offset;
+    void *ptr;
+ 
+-   if (!radv_cmd_buffer_upload_alloc(cmd_buffer, pc_state->size, &offset, &ptr))
++   if (!radv_upload_alloc(cmd_buffer, pc_state->size, 0, &offset, &ptr))
+       return;
+ 
+    memcpy(ptr, cmd_buffer->push_constants, pc_state->size);
+@@ -7432,7 +7681,7 @@ radv_upload_dynamic_descriptors_offsets(struct radv_cmd_buffer *cmd_buffer,
+    unsigned offset;
+    void *ptr;
+ 
+-   if (!radv_cmd_buffer_upload_alloc(cmd_buffer, size, &offset, &ptr))
++   if (!radv_upload_alloc(cmd_buffer, size, 0, &offset, &ptr))
+       return;
+ 
+    memcpy(ptr, descriptors_state->dynamic_descriptors_offsets, size);
+@@ -7476,7 +7725,7 @@ radv_upload_dynamic_descriptors(struct radv_cmd_buffer *cmd_buffer,
+    unsigned offset;
+    void *ptr;
+ 
+-   if (!radv_cmd_buffer_upload_alloc(cmd_buffer, size, &offset, &ptr))
++   if (!radv_upload_alloc(cmd_buffer, size, 0, &offset, &ptr))
+       return;
+ 
+    memcpy(ptr, descriptors_state->dynamic_buffers, size);
+@@ -7538,16 +7787,42 @@ radv_get_vbo_info(const struct radv_cmd_buffer *cmd_buffer, uint32_t idx, struct
+    vbo_info->non_trivial_format = d->vertex_input.non_trivial_format[idx];
+ }
+ 
++/* What the vertex descriptor build reads from the device and the shader, loaded once per flush. */
++struct radv_vb_desc_consts {
++   enum amd_gfx_level chip;
++   bool per_attribute;     /* vs->info.vs.use_per_attribute_vb_descs */
++   uint32_t word3_trivial; /* rsrc_word3 of the 32_UINT XYZW format */
++   uint32_t word3_level;   /* S_008F0C_RESOURCE_LEVEL(has_desc_resource_level), GFX10+ */
++};
++
++static ALWAYS_INLINE void
++radv_vb_desc_consts_init(const struct radv_cmd_buffer *cmd_buffer, const struct radv_shader *vs,
++                         struct radv_vb_desc_consts *k)
++{
++   const struct radv_physical_device *pdev = radv_device_physical(radv_cmd_buffer_device(cmd_buffer));
++
++   k->chip = pdev->info.gfx_level;
++   k->per_attribute = vs->info.vs.use_per_attribute_vb_descs;
++   k->word3_trivial = S_008F0C_DST_SEL_X(V_008F0C_SQ_SEL_X) | S_008F0C_DST_SEL_Y(V_008F0C_SQ_SEL_Y) |
++                      S_008F0C_DST_SEL_Z(V_008F0C_SQ_SEL_Z) | S_008F0C_DST_SEL_W(V_008F0C_SQ_SEL_W);
++   if (pdev->info.gfx_level >= GFX10) {
++      k->word3_trivial |= S_008F0C_FORMAT_GFX10(pdev->info.desc_gfx_level >= GFX11 ? V_008F0C_GFX11_FORMAT_32_UINT
++                                                                                   : V_008F0C_GFX10_FORMAT_32_UINT);
++   } else {
++      k->word3_trivial |=
++         S_008F0C_NUM_FORMAT(V_008F0C_BUF_NUM_FORMAT_UINT) | S_008F0C_DATA_FORMAT(V_008F0C_BUF_DATA_FORMAT_32);
++   }
++   k->word3_level = S_008F0C_RESOURCE_LEVEL(pdev->info.compiler_info.has_desc_resource_level);
++}
++
+ ALWAYS_INLINE static void
+-radv_write_vertex_descriptor(const struct radv_cmd_buffer *cmd_buffer, const struct radv_shader *vs, const unsigned i,
+-                             const bool uses_dynamic_inputs, uint32_t *desc)
++radv_write_vertex_descriptor(const struct radv_cmd_buffer *cmd_buffer, const struct radv_vb_desc_consts *k,
++                             const unsigned i, const bool uses_dynamic_inputs, const uint32_t attribute_mask,
++                             uint32_t *desc)
+ {
+-   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+-   const struct radv_physical_device *pdev = radv_device_physical(device);
+-   const struct radv_dynamic_state *d = &cmd_buffer->state.dynamic;
+-   enum amd_gfx_level chip = pdev->info.gfx_level;
++   const enum amd_gfx_level chip = k->chip;
+ 
+-   if (uses_dynamic_inputs && !(d->vertex_input.attribute_mask & BITFIELD_BIT(i))) {
++   if (uses_dynamic_inputs && !(attribute_mask & BITFIELD_BIT(i))) {
+       /* No vertex attribute description given: assume that the shader doesn't use this
+        * location (vb_desc_usage_mask can be larger than attribute usage) and use a null
+        * descriptor to avoid hangs (prologs load all attributes, even if there are holes).
+@@ -7564,17 +7839,7 @@ radv_write_vertex_descriptor(const struct radv_cmd_buffer *cmd_buffer, const str
+    if (uses_dynamic_inputs && vbo_info.non_trivial_format) {
+       rsrc_word3 = vbo_info.non_trivial_format;
+    } else {
+-      rsrc_word3 = S_008F0C_DST_SEL_X(V_008F0C_SQ_SEL_X) | S_008F0C_DST_SEL_Y(V_008F0C_SQ_SEL_Y) |
+-                   S_008F0C_DST_SEL_Z(V_008F0C_SQ_SEL_Z) | S_008F0C_DST_SEL_W(V_008F0C_SQ_SEL_W);
+-
+-      if (pdev->info.gfx_level >= GFX10) {
+-         rsrc_word3 |= S_008F0C_FORMAT_GFX10(pdev->info.desc_gfx_level >= GFX11
+-                                                ? V_008F0C_GFX11_FORMAT_32_UINT
+-                                                : V_008F0C_GFX10_FORMAT_32_UINT);
+-      } else {
+-         rsrc_word3 |=
+-            S_008F0C_NUM_FORMAT(V_008F0C_BUF_NUM_FORMAT_UINT) | S_008F0C_DATA_FORMAT(V_008F0C_BUF_DATA_FORMAT_32);
+-      }
++      rsrc_word3 = k->word3_trivial;
+    }
+ 
+    if (!vbo_info.va) {
+@@ -7597,7 +7862,7 @@ radv_write_vertex_descriptor(const struct radv_cmd_buffer *cmd_buffer, const str
+    const unsigned stride = vbo_info.stride;
+    uint32_t num_records = vbo_info.size;
+ 
+-   if (vs->info.vs.use_per_attribute_vb_descs) {
++   if (k->per_attribute) {
+       const uint32_t attrib_end = vbo_info.attrib_offset + vbo_info.attrib_format_size;
+ 
+       if (num_records < attrib_end) {
+@@ -7640,8 +7905,7 @@ radv_write_vertex_descriptor(const struct radv_cmd_buffer *cmd_buffer, const str
+        * - 3: offset >= NUM_RECORDS (Raw)
+        */
+       int oob_select = stride ? V_008F0C_OOB_SELECT_STRUCTURED : V_008F0C_OOB_SELECT_RAW;
+-      rsrc_word3 |=
+-         S_008F0C_OOB_SELECT(oob_select) | S_008F0C_RESOURCE_LEVEL(pdev->info.compiler_info.has_desc_resource_level);
++      rsrc_word3 |= S_008F0C_OOB_SELECT(oob_select) | k->word3_level;
+    }
+ 
+    uint64_t va = vbo_info.va;
+@@ -7658,20 +7922,28 @@ ALWAYS_INLINE static void
+ radv_write_vertex_descriptors_dynamic(const struct radv_cmd_buffer *cmd_buffer, const struct radv_shader *vs,
+                                       void *vb_ptr)
+ {
++   struct radv_vb_desc_consts k;
++   radv_vb_desc_consts_init(cmd_buffer, vs, &k);
++   const unsigned num_attributes = vs->info.vs.num_attributes;
++   const uint32_t attribute_mask = cmd_buffer->state.dynamic.vertex_input.attribute_mask;
++
+    unsigned desc_index = 0;
+-   for (unsigned i = 0; i < vs->info.vs.num_attributes; i++) {
++   for (unsigned i = 0; i < num_attributes; i++) {
+       uint32_t *desc = &((uint32_t *)vb_ptr)[desc_index++ * 4];
+-      radv_write_vertex_descriptor(cmd_buffer, vs, i, true, desc);
++      radv_write_vertex_descriptor(cmd_buffer, &k, i, true, attribute_mask, desc);
+    }
+ }
+ 
+ ALWAYS_INLINE static void
+ radv_write_vertex_descriptors(const struct radv_cmd_buffer *cmd_buffer, const struct radv_shader *vs, void *vb_ptr)
+ {
++   struct radv_vb_desc_consts k;
++   radv_vb_desc_consts_init(cmd_buffer, vs, &k);
++
+    unsigned desc_index = 0;
+    u_foreach_bit (i, vs->info.vs.vb_desc_usage_mask) {
+       uint32_t *desc = &((uint32_t *)vb_ptr)[desc_index++ * 4];
+-      radv_write_vertex_descriptor(cmd_buffer, vs, i, false, desc);
++      radv_write_vertex_descriptor(cmd_buffer, &k, i, false, 0, desc);
+    }
+ }
+ 
+@@ -7696,7 +7968,7 @@ radv_flush_vertex_descriptors(struct radv_cmd_buffer *cmd_buffer)
+    uint64_t va;
+ 
+    /* allocate some descriptor state for vertex buffers */
+-   if (!radv_cmd_buffer_upload_alloc(cmd_buffer, vb_desc_alloc_size, &vb_offset, &vb_ptr))
++   if (!radv_upload_alloc(cmd_buffer, vb_desc_alloc_size, 0, &vb_offset, &vb_ptr))
+       return;
+ 
+    if (uses_dynamic_inputs)
+@@ -7796,8 +8068,7 @@ radv_flush_streamout_descriptors(struct radv_cmd_buffer *cmd_buffer)
+          }
+       }
+ 
+-      ac_build_raw_buffer_descriptor(pdev->info.desc_gfx_level, pdev->info.compiler_info.has_desc_resource_level, va, size,
+-                                     desc);
++      radv_build_raw_buffer_descriptor(pdev, va, size, desc);
+    }
+ 
+    desc_va = radv_buffer_get_va(cmd_buffer->upload.upload_bo);
+@@ -8976,6 +9247,56 @@ radv_xclipse_log_vertex_buffer(uint32_t binding, uint64_t addr, uint64_t size, u
+                    set_stride ? " (set at bind)" : "");
+ }
+ 
++/* One vertex buffer binding (the body of CmdBindVertexBuffers3KHR's loop), shared with
++ * CmdBindVertexBuffers2 so that the latter no longer builds a VkBindVertexBuffer3InfoKHR array on the
++ * stack to read it back. Same state updates, in the same order per binding. */
++static ALWAYS_INLINE void
++radv_bind_vertex_buffer(struct radv_cmd_buffer *cmd_buffer, uint32_t idx, uint64_t address, VkDeviceSize size,
++                        bool set_stride, VkDeviceSize range_stride, uint32_t *misaligned_mask_invalid)
++{
++   struct radv_vertex_buffer_state *vertex_buffer = &cmd_buffer->state.vertex_buffer;
++   struct radv_dynamic_state *d = &cmd_buffer->state.dynamic;
++
++   VkDeviceSize stride = set_stride ? range_stride : 0;
++   uint64_t addr = size ? address : 0;
++   radv_xclipse_log_vertex_buffer(idx, addr, size, stride, set_stride);
++
++   if (!!vertex_buffer->bindings[idx].addr != !!addr ||
++       (addr && ((vertex_buffer->bindings[idx].addr & 0x3) != (addr & 0x3) ||
++                 (set_stride && (d->vk.vi_binding_strides[idx] & 0x3) != (stride & 0x3))))) {
++      *misaligned_mask_invalid |= d->vertex_input.bindings_match_attrib ? BITFIELD_BIT(idx) : 0xffffffff;
++   }
++
++   vertex_buffer->bindings[idx].addr = addr;
++   vertex_buffer->bindings[idx].size = size;
++
++   /* If setStride=false, it shouldn't overwrite the strides specified by CmdSetVertexInputEXT */
++   if (set_stride)
++      radv_cmd_set_vertex_binding_strides(cmd_buffer, idx, 1, (uint16_t *)&stride);
++
++   uint32_t bit = BITFIELD_BIT(idx);
++   if (size) {
++      vertex_buffer->bound_mask |= bit;
++   } else {
++      vertex_buffer->bound_mask &= ~bit;
++   }
++}
++
++static ALWAYS_INLINE void
++radv_bind_vertex_buffers_finish(struct radv_cmd_buffer *cmd_buffer, uint32_t misaligned_mask_invalid)
++{
++   struct radv_dynamic_state *d = &cmd_buffer->state.dynamic;
++
++   if (misaligned_mask_invalid & ~d->vertex_input.vbo_misaligned_mask_invalid) {
++      d->vertex_input.vbo_misaligned_mask_invalid |= misaligned_mask_invalid;
++      d->vertex_input.vbo_misaligned_mask &= ~misaligned_mask_invalid;
++      d->vertex_input.vbo_unaligned_mask &= ~misaligned_mask_invalid;
++      cmd_buffer->state.dirty |= RADV_CMD_DIRTY_VS_PROLOG_STATE;
++   }
++
++   cmd_buffer->state.dirty |= RADV_CMD_DIRTY_VERTEX_BUFFER;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ radv_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
+                            const VkBuffer *pBuffers, const VkDeviceSize *pOffsets, const VkDeviceSize *pSizes,
+@@ -8984,8 +9305,12 @@ radv_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
+    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+    struct radv_cmd_stream *cs = cmd_buffer->cs;
++   uint32_t misaligned_mask_invalid = 0;
+ 
+-   STACK_ARRAY(VkBindVertexBuffer3InfoKHR, bindings, bindingCount);
++   /* We have to defer setting up vertex buffer since we need the buffer
++    * stride from the pipeline. */
++
++   assert(firstBinding + bindingCount <= MAX_VBS);
+ 
+    for (uint32_t i = 0; i < bindingCount; i++) {
+       VK_FROM_HANDLE(radv_buffer, buffer, pBuffers[i]);
+@@ -8998,17 +9323,11 @@ radv_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
+             &buffer->vk, pOffsets[i], pSizes != NULL ? pSizes[i] : VK_WHOLE_SIZE, pStrides != NULL ? pStrides[i] : 0);
+       }
+ 
+-      bindings[i] = (VkBindVertexBuffer3InfoKHR){
+-         .sType = VK_STRUCTURE_TYPE_BIND_VERTEX_BUFFER_3_INFO_KHR,
+-         .addressRange = addr_range,
+-         .addressFlags = buffer ? buffer->vk.address_flags : 0,
+-         .setStride = pStrides != NULL,
+-      };
++      radv_bind_vertex_buffer(cmd_buffer, firstBinding + i, addr_range.address, addr_range.size, pStrides != NULL,
++                              addr_range.stride, &misaligned_mask_invalid);
+    }
+ 
+-   radv_CmdBindVertexBuffers3KHR(commandBuffer, firstBinding, bindingCount, bindingCount > 0 ? bindings : NULL);
+-
+-   STACK_ARRAY_FINISH(bindings);
++   radv_bind_vertex_buffers_finish(cmd_buffer, misaligned_mask_invalid);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -9016,8 +9335,6 @@ radv_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer, uint32_t firstBindi
+                               const VkBindVertexBuffer3InfoKHR *pBindingInfos)
+ {
+    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+-   struct radv_vertex_buffer_state *vertex_buffer = &cmd_buffer->state.vertex_buffer;
+-   struct radv_dynamic_state *d = &cmd_buffer->state.dynamic;
+ 
+    /* We have to defer setting up vertex buffer since we need the buffer
+     * stride from the pipeline. */
+@@ -9028,42 +9345,13 @@ radv_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer, uint32_t firstBindi
+ 
+    for (uint32_t i = 0; i < bindingCount; i++) {
+       const VkBindVertexBuffer3InfoKHR *binding_info = &pBindingInfos[i];
+-      uint32_t idx = firstBinding + i;
+ 
+-      VkDeviceSize size = binding_info->addressRange.size;
+-      VkDeviceSize stride = binding_info->setStride ? binding_info->addressRange.stride : 0;
+-      uint64_t addr = size ? binding_info->addressRange.address : 0;
+-      radv_xclipse_log_vertex_buffer(idx, addr, size, stride, binding_info->setStride);
+-
+-      if (!!vertex_buffer->bindings[idx].addr != !!addr ||
+-          (addr && ((vertex_buffer->bindings[idx].addr & 0x3) != (addr & 0x3) ||
+-                    (binding_info->setStride && (d->vk.vi_binding_strides[idx] & 0x3) != (stride & 0x3))))) {
+-         misaligned_mask_invalid |= d->vertex_input.bindings_match_attrib ? BITFIELD_BIT(idx) : 0xffffffff;
+-      }
+-
+-      vertex_buffer->bindings[idx].addr = addr;
+-      vertex_buffer->bindings[idx].size = size;
+-
+-      /* If setStride=false, it shouldn't overwrite the strides specified by CmdSetVertexInputEXT */
+-      if (binding_info->setStride)
+-         radv_cmd_set_vertex_binding_strides(cmd_buffer, idx, 1, (uint16_t *)&stride);
+-
+-      uint32_t bit = BITFIELD_BIT(idx);
+-      if (size) {
+-         vertex_buffer->bound_mask |= bit;
+-      } else {
+-         vertex_buffer->bound_mask &= ~bit;
+-      }
++      radv_bind_vertex_buffer(cmd_buffer, firstBinding + i, binding_info->addressRange.address,
++                              binding_info->addressRange.size, binding_info->setStride,
++                              binding_info->addressRange.stride, &misaligned_mask_invalid);
+    }
+ 
+-   if (misaligned_mask_invalid & ~d->vertex_input.vbo_misaligned_mask_invalid) {
+-      d->vertex_input.vbo_misaligned_mask_invalid |= misaligned_mask_invalid;
+-      d->vertex_input.vbo_misaligned_mask &= ~misaligned_mask_invalid;
+-      d->vertex_input.vbo_unaligned_mask &= ~misaligned_mask_invalid;
+-      cmd_buffer->state.dirty |= RADV_CMD_DIRTY_VS_PROLOG_STATE;
+-   }
+-
+-   cmd_buffer->state.dirty |= RADV_CMD_DIRTY_VERTEX_BUFFER;
++   radv_bind_vertex_buffers_finish(cmd_buffer, misaligned_mask_invalid);
+ }
+ 
+ static uint32_t
+@@ -9216,8 +9504,7 @@ radv_bind_descriptor_sets(struct radv_cmd_buffer *cmd_buffer, const VkBindDescri
+             uint64_t va = range->va + pBindDescriptorSetsInfo->pDynamicOffsets[dyn_idx];
+             const uint32_t size = no_dynamic_bounds ? 0xffffffffu : range->size;
+ 
+-            ac_build_raw_buffer_descriptor(pdev->info.desc_gfx_level, pdev->info.compiler_info.has_desc_resource_level, va,
+-                                           size, dst);
++            radv_build_raw_buffer_descriptor(pdev, va, size, dst);
+          }
+ 
+          descriptors_state->dynamic_descriptors_offsets[set_idx] = dynamic_offset_start;
+@@ -9244,7 +9531,76 @@ radv_CmdBindDescriptorSets2(VkCommandBuffer commandBuffer, const VkBindDescripto
+    }
+ }
+ 
+-static bool
++/* The Vulkan 1.0 entrypoint, direct: vk_common's wrapper builds the same info and goes through the
++ * dispatch table to CmdBindDescriptorSets2, whose stage tests select exactly this bind point
++ * (vk_shader_stages_from_bind_point). Called once or more per draw by most games. */
++static ATTRIBUTE_NOINLINE void
++radv_cmd_bind_descriptor_sets_info(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
++                                   VkPipelineLayout layout, uint32_t firstSet, uint32_t descriptorSetCount,
++                                   const VkDescriptorSet *pDescriptorSets, uint32_t dynamicOffsetCount,
++                                   const uint32_t *pDynamicOffsets)
++{
++   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
++
++   const VkBindDescriptorSetsInfo info = {
++      .sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO,
++      .stageFlags = vk_shader_stages_from_bind_point(pipelineBindPoint),
++      .layout = layout,
++      .firstSet = firstSet,
++      .descriptorSetCount = descriptorSetCount,
++      .pDescriptorSets = pDescriptorSets,
++      .dynamicOffsetCount = dynamicOffsetCount,
++      .pDynamicOffsets = pDynamicOffsets,
++   };
++
++   switch (pipelineBindPoint) {
++   case VK_PIPELINE_BIND_POINT_GRAPHICS:
++   case VK_PIPELINE_BIND_POINT_COMPUTE:
++   case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR:
++      radv_bind_descriptor_sets(cmd_buffer, &info, pipelineBindPoint);
++      break;
++   default:
++      radv_CmdBindDescriptorSets2(commandBuffer, &info);
++      break;
++   }
++}
++
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdBindDescriptorSets(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
++                           VkPipelineLayout layout, uint32_t firstSet, uint32_t descriptorSetCount,
++                           const VkDescriptorSet *pDescriptorSets, uint32_t dynamicOffsetCount,
++                           const uint32_t *pDynamicOffsets)
++{
++   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
++
++   /* Rebinding the sets that are already bound and valid, none with dynamic offsets, changes nothing:
++    * radv_bind_descriptor_sets would skip every one of them (no state, no dirty bit, no BO). Games that
++    * bind per draw hit this most of the time. */
++   if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS || pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE ||
++       pipelineBindPoint == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
++      const struct radv_descriptor_state *descriptors_state =
++         radv_get_descriptors_state(cmd_buffer, pipelineBindPoint);
++      const uint32_t valid = descriptors_state->valid;
++      uint32_t i;
++
++      for (i = 0; i < descriptorSetCount; i++) {
++         VK_FROM_HANDLE(radv_descriptor_set, set, pDescriptorSets[i]);
++         const unsigned set_idx = i + firstSet;
++
++         if (set && (descriptors_state->sets[set_idx] != set || !(valid & (1u << set_idx)) ||
++                     set->header.layout->dynamic_offset_count))
++            break;
++      }
++
++      if (i == descriptorSetCount)
++         return;
++   }
++
++   radv_cmd_bind_descriptor_sets_info(commandBuffer, pipelineBindPoint, layout, firstSet, descriptorSetCount,
++                                      pDescriptorSets, dynamicOffsetCount, pDynamicOffsets);
++}
++
++static ALWAYS_INLINE bool
+ radv_init_push_descriptor_set(struct radv_cmd_buffer *cmd_buffer, struct radv_descriptor_set *set,
+                               struct radv_descriptor_set_layout *layout, VkPipelineBindPoint bind_point)
+ {
+@@ -9279,38 +9635,47 @@ radv_init_push_descriptor_set(struct radv_cmd_buffer *cmd_buffer, struct radv_de
+    return true;
+ }
+ 
+-static void
+-radv_push_descriptor_set(struct radv_cmd_buffer *cmd_buffer, const VkPushDescriptorSetInfoKHR *pPushDescriptorSetInfo,
+-                         VkPipelineBindPoint bind_point)
++/* The push itself, with its arguments spelled out so that the per-draw entry below expands it for its bind
++ * point without building an info structure; radv_push_descriptor_set is the same code for the other callers. */
++static ALWAYS_INLINE void
++radv_push_descriptor_set_impl(struct radv_cmd_buffer *cmd_buffer, VkPipelineBindPoint bind_point,
++                              VkPipelineLayout _layout, uint32_t set_idx, uint32_t descriptorWriteCount,
++                              const VkWriteDescriptorSet *pDescriptorWrites)
+ {
+-   VK_FROM_HANDLE(radv_pipeline_layout, layout, pPushDescriptorSetInfo->layout);
++   VK_FROM_HANDLE(radv_pipeline_layout, layout, _layout);
+    struct radv_descriptor_state *descriptors_state = radv_get_descriptors_state(cmd_buffer, bind_point);
+    struct radv_descriptor_set *push_set = (struct radv_descriptor_set *)&descriptors_state->push_set.set;
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+ 
+-   assert(layout->set[pPushDescriptorSetInfo->set].layout->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT);
++   assert(layout->set[set_idx].layout->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT);
+ 
+-   if (!radv_init_push_descriptor_set(cmd_buffer, push_set, layout->set[pPushDescriptorSetInfo->set].layout,
+-                                      bind_point))
++   if (!radv_init_push_descriptor_set(cmd_buffer, push_set, layout->set[set_idx].layout, bind_point))
+       return;
+ 
+    /* Check that there are no inline uniform block updates when calling vkCmdPushDescriptorSet()
+     * because it is invalid, according to Vulkan spec.
+     */
+-   for (int i = 0; i < pPushDescriptorSetInfo->descriptorWriteCount; i++) {
+-      ASSERTED const VkWriteDescriptorSet *writeset = &pPushDescriptorSetInfo->pDescriptorWrites[i];
++   for (int i = 0; i < descriptorWriteCount; i++) {
++      ASSERTED const VkWriteDescriptorSet *writeset = &pDescriptorWrites[i];
+       assert(writeset->descriptorType != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK);
+    }
+ 
+-   radv_cmd_update_descriptor_sets(device, cmd_buffer, radv_descriptor_set_to_handle(push_set),
+-                                   pPushDescriptorSetInfo->descriptorWriteCount,
+-                                   pPushDescriptorSetInfo->pDescriptorWrites, 0, NULL);
++   radv_cmd_push_descriptor_writes(device, cmd_buffer, push_set, descriptorWriteCount, pDescriptorWrites);
+ 
+-   radv_set_descriptor_set(cmd_buffer, bind_point, push_set, pPushDescriptorSetInfo->set);
++   radv_set_descriptor_set_inline(descriptors_state, push_set, set_idx);
+ 
+    radv_flush_push_descriptors(cmd_buffer, descriptors_state);
+ }
+ 
++static void
++radv_push_descriptor_set(struct radv_cmd_buffer *cmd_buffer, const VkPushDescriptorSetInfoKHR *pPushDescriptorSetInfo,
++                         VkPipelineBindPoint bind_point)
++{
++   radv_push_descriptor_set_impl(cmd_buffer, bind_point, pPushDescriptorSetInfo->layout, pPushDescriptorSetInfo->set,
++                                 pPushDescriptorSetInfo->descriptorWriteCount,
++                                 pPushDescriptorSetInfo->pDescriptorWrites);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ radv_CmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer, const VkPushDescriptorSetInfoKHR *pPushDescriptorSetInfo)
+ {
+@@ -9329,33 +9694,91 @@ radv_CmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer, const VkPushDescrip
+    }
+ }
+ 
++/* Direct entry for the non-"2" command (core vkCmdPushDescriptorSet and its KHR alias share this slot): the
++ * runtime's generic version builds the info structure and re-enters through the dispatch table to
++ * radv_CmdPushDescriptorSet2KHR, which then re-derives the bind point from the stage flags it was given. The
++ * stage flags of a bind point select exactly that bind point (vk_shader_stages_from_bind_point), so going
++ * straight to radv_push_descriptor_set is the same work without the extra call and tests. */
+ VKAPI_ATTR void VKAPI_CALL
+-radv_CmdPushDescriptorSetWithTemplate2KHR(
+-   VkCommandBuffer commandBuffer, const VkPushDescriptorSetWithTemplateInfoKHR *pPushDescriptorSetWithTemplateInfo)
++radv_CmdPushDescriptorSetKHR(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
++                             VkPipelineLayout layout, uint32_t set, uint32_t descriptorWriteCount,
++                             const VkWriteDescriptorSet *pDescriptorWrites)
+ {
+    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+-   VK_FROM_HANDLE(radv_pipeline_layout, layout, pPushDescriptorSetWithTemplateInfo->layout);
+-   VK_FROM_HANDLE(radv_descriptor_update_template, templ, pPushDescriptorSetWithTemplateInfo->descriptorUpdateTemplate);
++
++   /* Graphics pushes are the per-draw ones: expanded here with the bind point known. */
++   if (likely(pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)) {
++      radv_push_descriptor_set_impl(cmd_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, set, descriptorWriteCount,
++                                    pDescriptorWrites);
++      return;
++   }
++
++   const VkPushDescriptorSetInfoKHR info = {
++      .sType = VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_INFO_KHR,
++      .stageFlags = vk_shader_stages_from_bind_point(pipelineBindPoint),
++      .layout = layout,
++      .set = set,
++      .descriptorWriteCount = descriptorWriteCount,
++      .pDescriptorWrites = pDescriptorWrites,
++   };
++
++   switch (pipelineBindPoint) {
++   case VK_PIPELINE_BIND_POINT_COMPUTE:
++   case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR:
++      radv_push_descriptor_set(cmd_buffer, &info, pipelineBindPoint);
++      break;
++   default:
++      radv_CmdPushDescriptorSet2KHR(commandBuffer, &info);
++      break;
++   }
++}
++
++static ALWAYS_INLINE void
++radv_push_descriptor_set_with_template(struct radv_cmd_buffer *cmd_buffer,
++                                       VkDescriptorUpdateTemplate descriptorUpdateTemplate,
++                                       VkPipelineLayout _layout, uint32_t set, const void *pData)
++{
++   VK_FROM_HANDLE(radv_pipeline_layout, layout, _layout);
++   VK_FROM_HANDLE(radv_descriptor_update_template, templ, descriptorUpdateTemplate);
+    struct radv_descriptor_state *descriptors_state = radv_get_descriptors_state(cmd_buffer, templ->bind_point);
+    struct radv_descriptor_set *push_set = (struct radv_descriptor_set *)&descriptors_state->push_set.set;
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+ 
+-   assert(layout->set[pPushDescriptorSetWithTemplateInfo->set].layout->flags &
+-          VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT);
++   assert(layout->set[set].layout->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT);
+ 
+-   if (!radv_init_push_descriptor_set(cmd_buffer, push_set, layout->set[pPushDescriptorSetWithTemplateInfo->set].layout,
+-                                      templ->bind_point))
++   if (!radv_init_push_descriptor_set(cmd_buffer, push_set, layout->set[set].layout, templ->bind_point))
+       return;
+ 
+-   radv_cmd_update_descriptor_set_with_template(device, cmd_buffer, push_set,
+-                                                pPushDescriptorSetWithTemplateInfo->descriptorUpdateTemplate,
+-                                                pPushDescriptorSetWithTemplateInfo->pData);
++   radv_cmd_update_descriptor_set_with_template(device, cmd_buffer, push_set, descriptorUpdateTemplate, pData);
+ 
+-   radv_set_descriptor_set(cmd_buffer, templ->bind_point, push_set, pPushDescriptorSetWithTemplateInfo->set);
++   radv_set_descriptor_set_inline(descriptors_state, push_set, set);
+ 
+    radv_flush_push_descriptors(cmd_buffer, descriptors_state);
+ }
+ 
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdPushDescriptorSetWithTemplate2KHR(
++   VkCommandBuffer commandBuffer, const VkPushDescriptorSetWithTemplateInfoKHR *pPushDescriptorSetWithTemplateInfo)
++{
++   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
++
++   radv_push_descriptor_set_with_template(cmd_buffer, pPushDescriptorSetWithTemplateInfo->descriptorUpdateTemplate,
++                                          pPushDescriptorSetWithTemplateInfo->layout,
++                                          pPushDescriptorSetWithTemplateInfo->set,
++                                          pPushDescriptorSetWithTemplateInfo->pData);
++}
++
++/* Direct entry for the non-"2" command, same reason as radv_CmdPushDescriptorSetKHR. */
++VKAPI_ATTR void VKAPI_CALL
++radv_CmdPushDescriptorSetWithTemplateKHR(VkCommandBuffer commandBuffer,
++                                         VkDescriptorUpdateTemplate descriptorUpdateTemplate,
++                                         VkPipelineLayout layout, uint32_t set, const void *pData)
++{
++   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
++
++   radv_push_descriptor_set_with_template(cmd_buffer, descriptorUpdateTemplate, layout, set, pData);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ radv_CmdPushConstants2(VkCommandBuffer commandBuffer, const VkPushConstantsInfo *pPushConstantsInfo)
+ {
+@@ -10076,7 +10499,19 @@ radv_reset_shader_object_state(struct radv_cmd_buffer *cmd_buffer, VkPipelineBin
+          cmd_buffer->state.shader_objs[MESA_SHADER_COMPUTE] = NULL;
+       }
+       break;
+-   case VK_PIPELINE_BIND_POINT_GRAPHICS:
++   case VK_PIPELINE_BIND_POINT_GRAPHICS: {
++      /* Pipelines are bound far more often than shader objects: test the graphics stages' objects
++       * together and walk them only when one is set. Same stages as RADV_GRAPHICS_STAGE_BITS. */
++      static_assert(RADV_GRAPHICS_STAGE_BITS ==
++                       (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
++                        VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT | VK_SHADER_STAGE_GEOMETRY_BIT |
++                        VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT),
++                    "graphics stages");
++      struct radv_shader_object *const *o = cmd_buffer->state.shader_objs;
++      if (!((uintptr_t)o[MESA_SHADER_VERTEX] | (uintptr_t)o[MESA_SHADER_TESS_CTRL] |
++            (uintptr_t)o[MESA_SHADER_TESS_EVAL] | (uintptr_t)o[MESA_SHADER_GEOMETRY] |
++            (uintptr_t)o[MESA_SHADER_FRAGMENT] | (uintptr_t)o[MESA_SHADER_TASK] | (uintptr_t)o[MESA_SHADER_MESH]))
++         break;
+       radv_foreach_stage (s, RADV_GRAPHICS_STAGE_BITS) {
+          if (cmd_buffer->state.shader_objs[s]) {
+             radv_bind_shader(cmd_buffer, NULL, s);
+@@ -10084,6 +10519,7 @@ radv_reset_shader_object_state(struct radv_cmd_buffer *cmd_buffer, VkPipelineBin
+          }
+       }
+       break;
++   }
+    default:
+       break;
+    }
+@@ -10498,11 +10934,9 @@ radv_CmdSetVertexInputEXT(VkCommandBuffer commandBuffer, uint32_t vertexBindingD
+    vertex_input->bindings_match_attrib = true;
+ 
+    enum amd_gfx_level chip = pdev->info.gfx_level;
+-   bool alpha_adjust = pdev->info.compiler_info.has_vtx_format_alpha_adjust_bug;
+-   /* The texture unit fetches vertices here, so the format enum follows the shader core, not
+-    * gfx_level. */
+-   const struct ac_vtx_format_info *vtx_info_table =
+-      ac_get_vtx_format_info_table(pdev->info.desc_gfx_level, alpha_adjust);
++   /* Per format, worked out at init from the shader core's table (the texture unit fetches vertices
++    * here, so the format enum follows desc_gfx_level, not gfx_level). */
++   const struct radv_vtx_format_fast *vtx_format_fast = pdev->vtx_format_fast;
+ 
+    for (unsigned i = 0; i < vertexAttributeDescriptionCount; i++) {
+       const VkVertexInputAttributeDescription2EXT *attrib = &pVertexAttributeDescriptions[i];
+@@ -10527,35 +10961,21 @@ radv_CmdSetVertexInputEXT(VkCommandBuffer commandBuffer, uint32_t vertexBindingD
+       vertex_input->offsets[loc] = attrib->offset;
+ 
+       enum pipe_format format = vk_format_map[attrib->format];
+-      const struct ac_vtx_format_info *vtx_info = &vtx_info_table[format];
++      assert(format <= PIPE_FORMAT_VERTEX_END);
++      const struct radv_vtx_format_fast *fmt = &vtx_format_fast[format];
++      const uint32_t fmt_flags = fmt->flags;
+ 
+       vertex_input->formats[loc] = format;
+-      uint8_t format_align_req_minus_1 = vtx_info->chan_byte_size >= 4 ? 3 : (vtx_info->element_size - 1);
++      const uint8_t format_align_req_minus_1 = fmt->format_align_req_minus_1;
+       vertex_input->format_align_req_minus_1[loc] = format_align_req_minus_1;
+-      uint8_t component_align_req_minus_1 =
+-         MIN2(vtx_info->chan_byte_size ? vtx_info->chan_byte_size : vtx_info->element_size, 4) - 1;
++      const uint8_t component_align_req_minus_1 = fmt->component_align_req_minus_1;
+       vertex_input->component_align_req_minus_1[loc] = component_align_req_minus_1;
+-      vertex_input->format_sizes[loc] = vtx_info->element_size;
+-      vertex_input->alpha_adjust_lo |= (vtx_info->alpha_adjust & 0x1) << loc;
+-      vertex_input->alpha_adjust_hi |= (vtx_info->alpha_adjust >> 1) << loc;
+-      if (G_008F0C_DST_SEL_X(vtx_info->dst_sel) == V_008F0C_SQ_SEL_Z)
+-         vertex_input->post_shuffle |= BITFIELD_BIT(loc);
+-
+-      if (vtx_info->has_hw_format & BITFIELD_BIT(vtx_info->num_channels - 1)) {
+-         const uint32_t hw_format = vtx_info->hw_format[vtx_info->num_channels - 1];
+-
+-         if (pdev->info.gfx_level >= GFX10) {
+-            vertex_input->non_trivial_format[loc] =
+-               vtx_info->dst_sel | S_008F0C_FORMAT_GFX10(hw_format) |
+-               S_008F0C_RESOURCE_LEVEL(pdev->info.compiler_info.has_desc_resource_level);
+-         } else {
+-            vertex_input->non_trivial_format[loc] =
+-               vtx_info->dst_sel | S_008F0C_NUM_FORMAT((hw_format >> 4) & 0x7) | S_008F0C_DATA_FORMAT(hw_format & 0xf);
+-         }
+-      } else {
+-         vertex_input->non_trivial_format[loc] = 0;
+-         vertex_input->nontrivial_formats |= BITFIELD_BIT(loc);
+-      }
++      vertex_input->format_sizes[loc] = fmt->element_size;
++      vertex_input->non_trivial_format[loc] = fmt->non_trivial_format;
++      vertex_input->alpha_adjust_lo |= (fmt_flags & RADV_VTX_FMT_ALPHA_ADJUST_LO ? 1u : 0u) << loc;
++      vertex_input->alpha_adjust_hi |= (fmt_flags & RADV_VTX_FMT_ALPHA_ADJUST_HI ? 1u : 0u) << loc;
++      vertex_input->post_shuffle |= (fmt_flags & RADV_VTX_FMT_POST_SHUFFLE ? 1u : 0u) << loc;
++      vertex_input->nontrivial_formats |= (fmt_flags & RADV_VTX_FMT_NO_HW_FORMAT ? 1u : 0u) << loc;
+ 
+       if (vertex_buffer->bound_mask & BITFIELD_BIT(attrib->binding)) {
+          uint32_t stride = binding->stride;
+@@ -15044,8 +15464,9 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
+    radv_upload_graphics_shader_descriptors(cmd_buffer);
+ 
+    /* One line per draw (log level 2), after state emit so the resolved colour export format
+-    * (including epilogs) is shown. */
+-   {
++    * (including epilogs) is shown. Tested first: ~30 arguments per draw are not worth building
++    * while the trace is off. */
++   if (unlikely(RADV_LOG_ON())) {
+       const struct radv_rendering_state *r = &cmd_buffer->state.render;
+       const struct radv_shader *ps = cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT];
+       const struct radv_image_view *c0 = r->color_att_count ? r->color_att[0].iview : NULL;
+diff --git a/src/amd/vulkan/radv_cmd_buffer.h b/src/amd/vulkan/radv_cmd_buffer.h
+index eaa0b6a..bfaeb92 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.h
++++ b/src/amd/vulkan/radv_cmd_buffer.h
+@@ -452,6 +452,7 @@ struct radv_enc_state {
+ struct radv_cmd_buffer_upload {
+    uint8_t *map;
+    unsigned offset;
++   unsigned line_size; /* scalar cache line size, a device constant kept here for radv_upload_alloc */
+    uint64_t size;
+    struct radeon_winsys_bo *upload_bo;
+    struct list_head list;
+@@ -487,6 +488,9 @@ struct radv_cmd_buffer_queue_state {
+    bool uses_perf_counters;
+ };
+ 
++#define RADV_PS_EPILOG_MEMO_SETS 32
++#define RADV_VS_PROLOG_MEMO_SETS 16
++
+ struct radv_cmd_buffer {
+    struct vk_command_buffer vk;
+ 
+@@ -524,6 +528,29 @@ struct radv_cmd_buffer {
+    struct set vs_prologs;
+    struct set ps_epilogs;
+ 
++   /* Xclipse: memo in front of the PS epilog lookup (lookup_ps_epilog). 2-way set-associative,
++    * keyed by the whole radv_ps_epilog_state. Never invalidated: an entry only holds a part that
++    * radv_shader_part_cache_get() returned for this command buffer, and device->ps_epilogs keeps
++    * every part until the device is destroyed (ps_epilogs above is never cleared either).
++    */
++   struct radv_ps_epilog_memo_entry {
++      struct radv_ps_epilog_state state;
++      uint32_t hash;
++      struct radv_shader_part *part;
++   } ps_epilog_memo[RADV_PS_EPILOG_MEMO_SETS][2];
++
++   /* Xclipse: memo in front of the VS prolog lookup (lookup_vs_prolog) for the prologs that are not
++    * prebuilt. 2-way set-associative, keyed by the whole radv_vs_prolog_key (memset, so the padding
++    * is zero). Never invalidated, for the same reason as ps_epilog_memo: an entry only holds a part
++    * that radv_shader_part_cache_get() returned for this command buffer, which stays in vs_prologs
++    * and device->vs_prologs until they are destroyed.
++    */
++   struct radv_vs_prolog_memo_entry {
++      struct radv_vs_prolog_key key;
++      uint32_t hash;
++      struct radv_shader_part *part;
++   } vs_prolog_memo[RADV_VS_PROLOG_MEMO_SETS][2];
++
+    /**
+     * Gang state.
+     * Used when the command buffer needs work done on a different queue
+diff --git a/src/amd/vulkan/radv_cp_dma.c b/src/amd/vulkan/radv_cp_dma.c
+index 0b736e3..ba1b3db 100644
+--- a/src/amd/vulkan/radv_cp_dma.c
++++ b/src/amd/vulkan/radv_cp_dma.c
+@@ -126,6 +126,23 @@ radv_emit_cp_dma(struct radv_cmd_buffer *cmd_buffer, uint64_t dst_va, uint64_t s
+  * | GFX12           | -         | yes  | MALL              |
+  *
+  */
++/* -1 until read. Process-wide, as the static it replaces; read once, on the first prefetch. */
++int radv_cp_dma_nopf = -1;
++
++bool
++radv_cp_dma_prefetch_off_init(const struct radv_physical_device *pdev)
++{
++   const char *e = getenv("RADV_XCLIPSE_NOPF");
++   int nopf = e && e[0] ? e[0] != '0' : ac_xclipse_chip_info(&pdev->info)->no_cp_dma_prefetch;
++#ifdef __ANDROID__
++   char v[PROP_VALUE_MAX] = {0};
++   if (!(e && e[0]) && __system_property_get("debug.radv_xclipse_nopf", v) > 0 && v[0])
++      nopf = v[0] != '0';
++#endif
++   radv_cp_dma_nopf = nopf;
++   return nopf;
++}
++
+ void
+ radv_cs_cp_dma_prefetch(const struct radv_device *device, struct radv_cmd_stream *cs, uint64_t va, unsigned size)
+ {
+@@ -143,17 +160,7 @@ radv_cs_cp_dma_prefetch(const struct radv_device *device, struct radv_cmd_stream
+     * earlier ones after these no-write-confirm prefetches (Eden froze within minutes of resource
+     * loads; JimVulkan/radv-xclipse PR #6), and the vendor never prefetches shaders on the graphics
+     * queue. debug.radv_xclipse_nopf 1/0 (or RADV_XCLIPSE_NOPF) overrides on any Xclipse. */
+-   static int nopf = -1;
+-   if (nopf < 0) {
+-      const char *e = getenv("RADV_XCLIPSE_NOPF");
+-      nopf = e && e[0] ? e[0] != '0' : ac_xclipse_chip_info(&pdev->info)->no_cp_dma_prefetch;
+-#ifdef __ANDROID__
+-      char v[PROP_VALUE_MAX] = {0};
+-      if (!(e && e[0]) && __system_property_get("debug.radv_xclipse_nopf", v) > 0 && v[0])
+-         nopf = v[0] != '0';
+-#endif
+-   }
+-   if (nopf)
++   if (radv_cp_dma_prefetch_off(pdev))
+       return;
+ 
+    radeon_check_space(ws, cs->b, 9);
+diff --git a/src/amd/vulkan/radv_cp_dma.h b/src/amd/vulkan/radv_cp_dma.h
+index b0e941d..beae177 100644
+--- a/src/amd/vulkan/radv_cp_dma.h
++++ b/src/amd/vulkan/radv_cp_dma.h
+@@ -15,11 +15,25 @@
+ #include <stdbool.h>
+ 
+ struct radv_device;
++struct radv_physical_device;
+ struct radv_cmd_stream;
+ struct radv_cmd_buffer;
+ 
+ void radv_cs_cp_dma_prefetch(const struct radv_device *device, struct radv_cmd_stream *cs, uint64_t va, unsigned size);
+ 
++/* No CP DMA prefetches on this device (radv_cs_cp_dma_prefetch). Kept in a global so that callers
++ * on the draw path test it inline, before computing anything for a prefetch that is dropped. */
++extern int radv_cp_dma_nopf;
++bool radv_cp_dma_prefetch_off_init(const struct radv_physical_device *pdev);
++
++static inline bool
++radv_cp_dma_prefetch_off(const struct radv_physical_device *pdev)
++{
++   if (__builtin_expect(radv_cp_dma_nopf >= 0, 1))
++      return radv_cp_dma_nopf;
++   return radv_cp_dma_prefetch_off_init(pdev);
++}
++
+ void radv_cp_dma_copy_memory(struct radv_cmd_buffer *cmd_buffer, uint64_t src_va, uint64_t dest_va, uint64_t size);
+ 
+ void radv_cp_dma_fill_memory(struct radv_cmd_buffer *cmd_buffer, uint64_t va, uint64_t size, unsigned value,
+diff --git a/src/amd/vulkan/radv_descriptor_set.c b/src/amd/vulkan/radv_descriptor_set.c
+index 63063b6..a31fdce 100644
+--- a/src/amd/vulkan/radv_descriptor_set.c
++++ b/src/amd/vulkan/radv_descriptor_set.c
+@@ -588,6 +588,21 @@ radv_update_descriptor_sets_impl(struct radv_device *device, struct radv_cmd_buf
+       }
+ 
+       ptr += binding_layout->size * writeset->dstArrayElement / 4;
++
++      /* Plain buffers are most of the writes (push descriptors every draw): same per-element work as the
++       * switch below, with the type, count and stride read once instead of after every descriptor store. */
++      if (writeset->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
++          writeset->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
++         const VkDescriptorType type = writeset->descriptorType;
++         const VkDescriptorBufferInfo *buffer_info = writeset->pBufferInfo;
++         const uint32_t count = writeset->descriptorCount;
++         const uint32_t stride = binding_layout->size / 4;
++
++         for (j = 0; j < count; ++j, ptr += stride)
++            radv_write_buffer_descriptor_impl(device, type, ptr, buffer_info + j);
++         continue;
++      }
++
+       for (j = 0; j < writeset->descriptorCount; ++j) {
+          switch (writeset->descriptorType) {
+          case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+@@ -715,6 +730,19 @@ radv_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
+                                     descriptorCopyCount, pDescriptorCopies);
+ }
+ 
++/* vkCmdPushDescriptorSet* writes (every draw in some games): always into the command buffer's push set and never
++ * with copies. Same code as radv_cmd_update_descriptor_sets with that known at compile time. */
++void
++radv_cmd_push_descriptor_writes(struct radv_device *device, struct radv_cmd_buffer *cmd_buffer,
++                                struct radv_descriptor_set *push_set, uint32_t descriptorWriteCount,
++                                const VkWriteDescriptorSet *pDescriptorWrites)
++{
++   assume(cmd_buffer != NULL);
++   assume(push_set != NULL);
++   radv_update_descriptor_sets_impl(device, cmd_buffer, radv_descriptor_set_to_handle(push_set), descriptorWriteCount,
++                                    pDescriptorWrites, 0, NULL);
++}
++
+ void
+ radv_cmd_update_descriptor_sets(struct radv_device *device, struct radv_cmd_buffer *cmd_buffer,
+                                 VkDescriptorSet dstSetOverride, uint32_t descriptorWriteCount,
+diff --git a/src/amd/vulkan/radv_descriptor_set.h b/src/amd/vulkan/radv_descriptor_set.h
+index 3a42ef8..5c46dd1 100644
+--- a/src/amd/vulkan/radv_descriptor_set.h
++++ b/src/amd/vulkan/radv_descriptor_set.h
+@@ -127,6 +127,10 @@ void radv_cmd_update_descriptor_sets(struct radv_device *device, struct radv_cmd
+                                      const VkWriteDescriptorSet *pDescriptorWrites, uint32_t descriptorCopyCount,
+                                      const VkCopyDescriptorSet *pDescriptorCopies);
+ 
++void radv_cmd_push_descriptor_writes(struct radv_device *device, struct radv_cmd_buffer *cmd_buffer,
++                                     struct radv_descriptor_set *push_set, uint32_t descriptorWriteCount,
++                                     const VkWriteDescriptorSet *pDescriptorWrites);
++
+ void radv_descriptor_set_destroy(struct radv_device *device, struct radv_descriptor_pool *pool,
+                                  struct radv_descriptor_set *set);
+ 
+diff --git a/src/amd/vulkan/radv_descriptors.h b/src/amd/vulkan/radv_descriptors.h
+index ee39a65..44930a5 100644
+--- a/src/amd/vulkan/radv_descriptors.h
++++ b/src/amd/vulkan/radv_descriptors.h
+@@ -54,19 +54,19 @@ radv_write_buffer_descriptor(struct radv_device *device, VkDescriptorType descri
+       return;
+    }
+ 
+-   if (pdev->info.compiler_info.has_smem_with_null_prt_bug && descriptor_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
++   if (descriptor_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+       /* Always use the "LOW" address space for UBOs because they are read-only and sparse feedback
+-       * isn't possible. This avoids clearing the control bit in shaders.
++       * isn't possible. This avoids clearing the control bit in shaders. (ubo_va_mask clears the
++       * control bit only when has_smem_with_null_prt_bug, it is ~0 otherwise.)
+        */
+-      va &= ~(1ull << pdev->info.address_prt_wa_control_bit);
++      va &= pdev->ubo_va_mask;
+    }
+ 
+    /* robustBufferAccess is relaxed enough to allow this (in combination with the alignment/size
+     * we return from vkGetBufferMemoryRequirements) and this allows the shader compiler to create
+     * more efficient 8/16-bit buffer accesses.
+     */
+-   ac_build_raw_buffer_descriptor(pdev->info.desc_gfx_level, pdev->info.compiler_info.has_desc_resource_level, va,
+-                                  align(range, 4), dst);
++   radv_build_raw_buffer_descriptor(pdev, va, align(range, 4), dst);
+ }
+ 
+ static ALWAYS_INLINE void
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index 0db9df2..4e1dc90 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -2985,6 +2985,91 @@ radv_init_dri_options(struct radv_physical_device *pdev)
+    }
+ }
+ 
++
++/* See radv_physical_device::vtx_format_fast: the same expressions vkCmdSetVertexInputEXT used per
++ * attribute. */
++static void
++radv_init_vtx_format_fast(struct radv_physical_device *pdev)
++{
++   const struct ac_vtx_format_info *vtx_info_table = ac_get_vtx_format_info_table(
++      pdev->info.desc_gfx_level, pdev->info.compiler_info.has_vtx_format_alpha_adjust_bug);
++
++   for (unsigned format = 0; format <= PIPE_FORMAT_VERTEX_END; format++) {
++      const struct ac_vtx_format_info *vtx_info = &vtx_info_table[format];
++      struct radv_vtx_format_fast *f = &pdev->vtx_format_fast[format];
++
++      f->format_align_req_minus_1 = vtx_info->chan_byte_size >= 4 ? 3 : (vtx_info->element_size - 1);
++      f->component_align_req_minus_1 =
++         MIN2(vtx_info->chan_byte_size ? vtx_info->chan_byte_size : vtx_info->element_size, 4) - 1;
++      f->element_size = vtx_info->element_size;
++      f->flags = 0;
++      if (vtx_info->alpha_adjust & 0x1)
++         f->flags |= RADV_VTX_FMT_ALPHA_ADJUST_LO;
++      if (vtx_info->alpha_adjust >> 1)
++         f->flags |= RADV_VTX_FMT_ALPHA_ADJUST_HI;
++      if (G_008F0C_DST_SEL_X(vtx_info->dst_sel) == V_008F0C_SQ_SEL_Z)
++         f->flags |= RADV_VTX_FMT_POST_SHUFFLE;
++
++      /* Entries of formats that are not vertex formats are all zero (num_channels 0): no hardware format. */
++      if (vtx_info->num_channels && (vtx_info->has_hw_format & BITFIELD_BIT(vtx_info->num_channels - 1))) {
++         const uint32_t hw_format = vtx_info->hw_format[vtx_info->num_channels - 1];
++
++         if (pdev->info.gfx_level >= GFX10) {
++            f->non_trivial_format = vtx_info->dst_sel | S_008F0C_FORMAT_GFX10(hw_format) |
++                                    S_008F0C_RESOURCE_LEVEL(pdev->info.compiler_info.has_desc_resource_level);
++         } else {
++            f->non_trivial_format =
++               vtx_info->dst_sel | S_008F0C_NUM_FORMAT((hw_format >> 4) & 0x7) | S_008F0C_DATA_FORMAT(hw_format & 0xf);
++         }
++      } else {
++         f->non_trivial_format = 0;
++         f->flags |= RADV_VTX_FMT_NO_HW_FORMAT;
++      }
++   }
++}
++
++/* See radv_physical_device::raw_buf_desc_fast. The full builder stays the reference: the reduced form is used
++ * only if it reproduced it bit for bit on every test address/size below (all address bits, canonical high
++ * addresses, the sizes used by the driver: 0, 4-aligned ranges, 0xffffffff). */
++static void
++radv_init_raw_buffer_descriptor(struct radv_physical_device *pdev)
++{
++   const enum amd_gfx_level gfx_level = pdev->info.desc_gfx_level;
++   const bool rl = pdev->info.compiler_info.has_desc_resource_level;
++   static const uint64_t vas[] = {
++      0x0ull, 0x4ull, 0x1000ull, 0x0000123456789abcull, 0x00005555aaaa5554ull, 0x0000aaaa5555aaa8ull,
++      0x0000ffff00000000ull, 0x00007fffffffff00ull, 0x0000fffffffffffcull, 0xffff800000000000ull,
++      0xffffffffffffffffull, 0x8000000000000004ull, 0x0001000000000000ull, 0xffffffff00000000ull,
++   };
++   static const uint32_t sizes[] = {0, 4, 0x10000, 0x7ffffffcu, 0xfffffffcu, 0xffffffffu};
++   uint32_t zero[4], ones[4];
++
++   ac_build_raw_buffer_descriptor(gfx_level, rl, 0, 0, zero);
++   ac_build_raw_buffer_descriptor(gfx_level, rl, 0xffffffff00000000ull, 0, ones);
++
++   pdev->raw_buf_desc_w1 = zero[1];
++   pdev->raw_buf_desc_hi_mask = ones[1] ^ zero[1];
++   pdev->raw_buf_desc_w3 = zero[3];
++   pdev->raw_buf_desc_fast = true;
++
++   for (unsigned i = 0; i < ARRAY_SIZE(vas) && pdev->raw_buf_desc_fast; i++) {
++      for (unsigned j = 0; j < ARRAY_SIZE(sizes); j++) {
++         uint32_t ref[4], fast[4];
++
++         ac_build_raw_buffer_descriptor(gfx_level, rl, vas[i], sizes[j], ref);
++         radv_build_raw_buffer_descriptor(pdev, vas[i], sizes[j], fast);
++         if (memcmp(ref, fast, sizeof(ref))) {
++            pdev->raw_buf_desc_fast = false;
++            break;
++         }
++      }
++   }
++
++   pdev->ubo_va_mask = pdev->info.compiler_info.has_smem_with_null_prt_bug
++                          ? ~(1ull << pdev->info.address_prt_wa_control_bit)
++                          : ~0ull;
++}
++
+ static VkResult
+ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm_device,
+                                 struct radv_physical_device **pdev_out)
+@@ -3174,6 +3259,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+       pdev->xclipse_dcc && !radv_xclipse_flag_off("RADV_XCLIPSE_DCC_SMALL", "radv_xclipse_dcc_small");
+    pdev->xclipse_llc = pdev->info.xclipse_model == AC_XCLIPSE_960 &&
+                        radv_xclipse_flag("RADV_XCLIPSE_LLC", "radv_xclipse_llc");
++   pdev->xclipse_pbb = ac_xclipse_pbb(&pdev->info);
+    /* The texture unit decodes ASTC and ETC2/EAC in hardware (codes measured, see
+     * ac_xclipse_astc_img_format() and ac_xclipse_etc2_img_format()), so neither is emulated. */
+    pdev->xclipse_native_astc = pdev->info.gfx11_shader_core;
+@@ -3194,6 +3280,9 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+    pdev->emulate_astc = pdev->drirc.features.require_astc;
+ #endif
+ 
++   radv_init_raw_buffer_descriptor(pdev);
++   radv_init_vtx_format_fast(pdev);
++
+    /* NaN at the colour export. A Maxwell shader translated to another ISA does not round exactly
+     * like the original (rsq/rcp/log of edge values, FMZ multiplies, fused or split FMA), so a pixel
+     * can come out NaN where the console wrote a number. NaN never fades: blending, bloom
+diff --git a/src/amd/vulkan/radv_physical_device.h b/src/amd/vulkan/radv_physical_device.h
+index ad03c7a..c6608ee 100644
+--- a/src/amd/vulkan/radv_physical_device.h
++++ b/src/amd/vulkan/radv_physical_device.h
+@@ -11,6 +11,7 @@
+ #ifndef RADV_PHYSICAL_DEVICE_H
+ #define RADV_PHYSICAL_DEVICE_H
+ 
++#include "ac_descriptors.h"
+ #include "ac_gpu_info.h"
+ #include "ac_perfcounter.h"
+ 
+@@ -23,6 +24,7 @@
+ #include "wsi_common.h"
+ 
+ #include "compiler/shader_enums.h"
++#include "util/format/u_formats.h"
+ #include "nir_shader_compiler_options.h"
+ 
+ #include "vk_physical_device.h"
+@@ -78,6 +80,21 @@ enum radv_drm_device_type {
+    RADV_DRM_DEVICE_VIRTIO,
+ };
+ 
++/* What vkCmdSetVertexInputEXT derives from a vertex format's ac_vtx_format_info, worked out once
++ * (radv_init_vtx_format_fast). */
++struct radv_vtx_format_fast {
++   uint32_t non_trivial_format; /* buffer descriptor word 3, 0 without a hardware format */
++   uint8_t format_align_req_minus_1;
++   uint8_t component_align_req_minus_1;
++   uint8_t element_size;
++   uint8_t flags; /* RADV_VTX_FMT_* */
++};
++
++#define RADV_VTX_FMT_ALPHA_ADJUST_LO 0x1
++#define RADV_VTX_FMT_ALPHA_ADJUST_HI 0x2
++#define RADV_VTX_FMT_POST_SHUFFLE    0x4
++#define RADV_VTX_FMT_NO_HW_FORMAT    0x8
++
+ struct radv_physical_device {
+    struct vk_physical_device vk;
+ 
+@@ -163,6 +180,22 @@ struct radv_physical_device {
+    /* Xclipse 960: restate the vendor's GL2/LLC cache policy every submit (RADV_XCLIPSE_LLC=1 /
+     * debug.radv_xclipse_llc 1; off by default). */
+    bool xclipse_llc;
++   /* Xclipse: ac_xclipse_pbb(&info), read once (its knob is read once too); NULL = upstream binning. */
++   const struct ac_xclipse_pbb *xclipse_pbb;
++
++   /* Raw buffer descriptors (UBO/SSBO/push descriptors/dynamic buffers): the words of
++    * ac_build_raw_buffer_descriptor() that do not depend on the address or the size, worked out once at
++    * init. raw_buf_desc_fast is set only when the reduced form gave the same four words as the full
++    * builder on a set of test addresses and sizes (radv_init_raw_buffer_descriptor). */
++   bool raw_buf_desc_fast;
++   uint32_t raw_buf_desc_w1;
++   uint32_t raw_buf_desc_hi_mask;
++   uint32_t raw_buf_desc_w3;
++   /* UBO address mask: clears the PRT workaround control bit when has_smem_with_null_prt_bug, else ~0. */
++   uint64_t ubo_va_mask;
++
++   /* Indexed by pipe format; every vertex format is <= PIPE_FORMAT_VERTEX_END. */
++   struct radv_vtx_format_fast vtx_format_fast[PIPE_FORMAT_VERTEX_END + 1];
+ 
+    /* Whether to emulate ASTC image support on HW without support. */
+    bool emulate_astc;
+@@ -366,4 +399,21 @@ radv_use_gfx11_streamout(const struct radv_physical_device *pdev)
+ /* Nova performance profile level, see radv_physical_device.c. */
+ int radv_xclipse_nova_level(void);
+ 
++/* Same four words as ac_build_raw_buffer_descriptor(info.desc_gfx_level, has_desc_resource_level, va, size). */
++static ALWAYS_INLINE void
++radv_build_raw_buffer_descriptor(const struct radv_physical_device *pdev, uint64_t va, uint32_t size,
++                                 uint32_t desc[4])
++{
++   if (likely(pdev->raw_buf_desc_fast)) {
++      desc[0] = (uint32_t)va;
++      desc[1] = pdev->raw_buf_desc_w1 | ((uint32_t)(va >> 32) & pdev->raw_buf_desc_hi_mask);
++      desc[2] = size;
++      desc[3] = pdev->raw_buf_desc_w3;
++      return;
++   }
++
++   ac_build_raw_buffer_descriptor(pdev->info.desc_gfx_level, pdev->info.compiler_info.has_desc_resource_level, va,
++                                  size, desc);
++}
++
+ #endif /* RADV_PHYSICAL_DEVICE_H */
+diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+index 8c763c0..b49399c 100644
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -2324,6 +2324,39 @@ radv_precompute_registers_pgm(const struct radv_device *device, struct radv_shad
+    }
+ }
+ 
++/* What radeon_set_sh_reg_seq() writes as the offset dword for each descriptor set of this shader, computed
++ * once here instead of on every draw. Only in the map modes that are pure functions of the offset (OFF,
++ * KMAP); SLOW keeps mapping at emission time. */
++static void
++radv_precompute_desc_set_regs(struct radv_shader *shader)
++{
++   const struct radv_userdata_locations *locs = &shader->info.user_sgprs_locs;
++   const uint8_t mode = ac_titan_map_mode;
++
++   shader->desc_set_regs_key = 0;
++
++   if (mode != AC_TITAN_MAP_OFF && mode != AC_TITAN_MAP_KMAP)
++      return;
++   if (locs->shader_data[AC_UD_INDIRECT_DESCRIPTORS].sgpr_idx != -1)
++      return;
++
++   u_foreach_bit (s, locs->descriptor_sets_enabled) {
++      const uint32_t reg = shader->info.user_data_0 + locs->descriptor_sets[s].sgpr_idx * 4;
++
++      if (locs->descriptor_sets[s].sgpr_idx < 0 || reg < SI_SH_REG_OFFSET || reg >= SI_SH_REG_END)
++         return;
++
++      const uint32_t dw = ac_titan_map_reg(SI_SH_REG_OFFSET, (reg - SI_SH_REG_OFFSET) >> 2, 1);
++      if (dw > UINT16_MAX)
++         return;
++
++      shader->desc_set_reg[s] = dw;
++   }
++
++   shader->desc_sets_enabled = locs->descriptor_sets_enabled;
++   shader->desc_set_regs_key = RADV_DESC_SET_REGS_VALID | mode;
++}
++
+ static void
+ radv_precompute_registers(struct radv_device *device, struct radv_shader *shader)
+ {
+@@ -2331,6 +2364,7 @@ radv_precompute_registers(struct radv_device *device, struct radv_shader *shader
+    const struct radv_shader_info *info = &shader->info;
+ 
+    radv_precompute_registers_pgm(device, shader);
++   radv_precompute_desc_set_regs(shader);
+ 
+    switch (info->stage) {
+    case MESA_SHADER_VERTEX:
+@@ -4284,23 +4318,6 @@ radv_compute_spi_ps_input(enum amd_gfx_level gfx_level, const struct radv_graphi
+    return spi_ps_input;
+ }
+ 
+-const struct radv_userdata_info *
+-radv_get_user_sgpr_info(const struct radv_shader *shader, int idx)
+-{
+-   return &shader->info.user_sgprs_locs.shader_data[idx];
+-}
+-
+-uint32_t
+-radv_get_user_sgpr_loc(const struct radv_shader *shader, int idx)
+-{
+-   const struct radv_userdata_info *loc = radv_get_user_sgpr_info(shader, idx);
+-
+-   if (loc->sgpr_idx == -1)
+-      return 0;
+-
+-   return shader->info.user_data_0 + loc->sgpr_idx * 4;
+-}
+-
+ uint32_t
+ radv_get_user_sgpr(const struct radv_shader *shader, int idx)
+ {
+diff --git a/src/amd/vulkan/radv_shader.h b/src/amd/vulkan/radv_shader.h
+index aba11f0..d69a72c 100644
+--- a/src/amd/vulkan/radv_shader.h
++++ b/src/amd/vulkan/radv_shader.h
+@@ -51,7 +51,8 @@ typedef struct nir_parameter nir_parameter;
+ 
+ #define radv_foreach_stage(stage, stage_bits)                                                                          \
+    for (mesa_shader_stage stage, __tmp = (mesa_shader_stage)((stage_bits) & RADV_STAGE_MASK);                          \
+-        stage = ffs(__tmp) - 1, __tmp; __tmp &= ~(1 << (stage)))
++        __tmp && ((stage = (mesa_shader_stage)__builtin_ctz(__tmp)), 1);                                               \
++        __tmp = (mesa_shader_stage)(__tmp & (__tmp - 1)))
+ 
+ enum radv_nggc_settings {
+    radv_nggc_none = 0,
+@@ -472,6 +473,8 @@ struct radv_shader_debug_info {
+    char *args_string;
+ };
+ 
++#define RADV_DESC_SET_REGS_VALID 0x80
++
+ struct radv_shader {
+    struct vk_pipeline_cache_object base;
+ 
+@@ -491,6 +494,14 @@ struct radv_shader {
+    struct radv_shader_regs regs;
+    uint32_t max_waves;
+ 
++   /* For the graphics descriptor flush, set by radv_precompute_registers(): the SET_SH_REG offset dword
++    * of each enabled descriptor set's user SGPRs, already through ac_titan_map_reg(). Valid while
++    * desc_set_regs_key == (RADV_DESC_SET_REGS_VALID | ac_titan_map_mode); 0 when not precomputed (indirect
++    * descriptors, or the SLOW map mode, where every write must go through the run checker). */
++   uint8_t desc_set_regs_key;
++   uint32_t desc_sets_enabled;
++   uint16_t desc_set_reg[MAX_SETS];
++
+    blake3_hash hash;
+ 
+    struct radv_shader_debug_info dbg;
+@@ -877,9 +888,24 @@ void radv_shader_combine_cfg_tes_gs(const struct radv_device *device, const stru
+                                     const struct radv_shader *gs, uint32_t *rsrc1_out, uint32_t *rsrc2_out,
+                                     uint32_t *rsrc4_out);
+ 
+-const struct radv_userdata_info *radv_get_user_sgpr_info(const struct radv_shader *shader, int idx);
++/* Called several times per draw from the descriptor/push-constant emit paths: kept inline so that each
++ * lookup is a load and a compare instead of a cross-object call. */
++static inline const struct radv_userdata_info *
++radv_get_user_sgpr_info(const struct radv_shader *shader, int idx)
++{
++   return &shader->info.user_sgprs_locs.shader_data[idx];
++}
++
++static inline uint32_t
++radv_get_user_sgpr_loc(const struct radv_shader *shader, int idx)
++{
++   const struct radv_userdata_info *loc = radv_get_user_sgpr_info(shader, idx);
++
++   if (loc->sgpr_idx == -1)
++      return 0;
+ 
+-uint32_t radv_get_user_sgpr_loc(const struct radv_shader *shader, int idx);
++   return shader->info.user_data_0 + loc->sgpr_idx * 4;
++}
+ 
+ uint32_t radv_get_user_sgpr(const struct radv_shader *shader, int idx);
+ 
+-- 
+2.43.0
+
