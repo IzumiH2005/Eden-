@@ -24,7 +24,11 @@ bundles, legacy files (chunkfiles: xml, .big) other than those --legacy picks.
                    0x4c, 0x38, 0x44, 0x3c, 0x5c, cull distance 0x6c, crowd LOD cross-fade 0x48)
   --legacy REGEX:  (with --kit) the mod's legacy files (chunkfiles) whose name matches, e.g. 'data/avatar/' (the edit screens' JSON): each
                    one that has a chunk of its own in a collector manifest the kit holds (legacy/chunk/<guid>.bin) is written as that
-                   chunk, and the manifest's entry gets the new sizes; files sharing a chunk with others are reported, not converted
+                   chunk, and the manifest's entry gets the new sizes; files sharing a chunk with others are reported, not converted.
+                   These chunks go in another cas (--legacy-cas): the game reads the collectors at boot, before it mounts the
+                   commentary install chunk of CAS (its cas lookup then finds nothing: a crash). A language chunk of installpackage_00
+                   is mounted before it; its own two loc chunks are only read for that language (Traditional Chinese by default):
+                   the file's first --legacy-cas-size bytes are kept from --base when it has the file, zeros otherwise
 """
 import argparse, io, os, re, struct, sys, zipfile
 
@@ -223,6 +227,18 @@ class KitSource:
 
 
 CROWD_TYPE = bytes.fromhex("1407020d")
+LEGACY_CAS = "Data/NX/superbundlelayout/installpackage_00/tw/cas_01.cas"   # 4 KiB, Traditional Chinese loc (install chunk 873d02ad)
+
+
+def cas_id_of(path, layout):
+    """the cas id of a RomFS cas path, its install chunk's persistentIndex from layout.toc"""
+    import fbnx
+    m = re.fullmatch(r"(Data|Patch)/NX/(superbundlelayout/.+)/cas_(\d+)\.cas", path)
+    if not m: raise SystemExit(f"{path}: not a cas path")
+    (_, lay), _ = fbnx.dbobject(layout, fbnx.TOC_BODY)
+    pi = {c["name"]: c["persistentIndex"] for c in lay["installManifest"]["installChunks"]}.get(m[2])
+    if pi is None: raise SystemExit(f"{path}: {m[2]} is no install chunk of layout.toc")
+    return fbtoc.cas_id(m[1] == "Patch", pi, int(m[3]))
 
 
 def crowd_edit(sw, how):
@@ -248,6 +264,8 @@ def main():
     ap.add_argument("--rename", action="append", default=[], help="PATTERN=>REPLACEMENT (re.sub) from a mod's names to the game's")
     ap.add_argument("--tocs", default="Patch,Data")
     ap.add_argument("--legacy", help="(with --kit) regex: the mod's legacy files to convert (their own chunk in a collector manifest)")
+    ap.add_argument("--legacy-cas", default=LEGACY_CAS, help="the cas file the legacy chunks go in (mounted before the boot collectors)")
+    ap.add_argument("--legacy-cas-size", type=int, default=4096, help="its size in the game (kept, zeros when --base lacks the file)")
     ap.add_argument("--set", action="append", default=[], metavar="EBX@OFF=VAL[,OFF=VAL...]",
                     help="write float32 VAL at payload offset OFF (hex or decimal) of the game's own ebx EBX; repeatable, "
                          "applied after the mods (the ebx keeps its size)")
@@ -286,7 +304,7 @@ def main():
     if legacy:
         if not a.kit: ap.error("--legacy needs --kit")
         coll, mans = collectors(src.kit)
-    man_edits = {}   # manifest GUID -> {entry offset: (stored, size, chunk index)}
+    man_edits, legacy_ids = {}, set()   # manifest GUID -> {entry offset: (stored, size, chunk index)}; the chunks read at boot
     absent = "pas dans le kit (type lourd non extrait)" if a.kit else "pas dans items.zip"
 
     # what each mod changes, later mods over earlier ones
@@ -324,7 +342,7 @@ def main():
                     report.append((t, "legacy", c["legacy"], f"chunk partagé avec {max(l[3] for l in locs) - 1} autres fichiers : non converti")); continue
                 data = mod.data(c); stored = len(fbblocks.encode_stored(data))
                 for mg, o, g, _ in locs:
-                    chunk_ops[g] = (data, c["legacy"])
+                    chunk_ops[g] = (data, c["legacy"]); legacy_ids.add(g)
                     ci = struct.unpack_from("<I", mans[mg], o + 24)[0]
                     man_edits.setdefault(mg, {})[o] = (stored, len(data), ci)
                 report.append((t, "legacy", c["legacy"], f"ok ({len(data)} octets, manifeste {', '.join(l[0][:8] for l in locs)})")); continue
@@ -348,7 +366,7 @@ def main():
     for mg, ed in man_edits.items():   # the collector manifests: the new files' sizes (a manifest keeps its own size)
         b = bytearray(mans[mg])
         for o, (stored, size, ci) in ed.items(): struct.pack_into("<5I", b, o + 8, 0, stored, 0, size, ci)
-        chunk_ops[mg] = (bytes(b), f"manifeste {mg}")
+        chunk_ops[mg] = (bytes(b), f"manifeste {mg}"); legacy_ids.add(mg)
         report.append(("--legacy", "chunk", mg, f"manifeste : {len(ed)} entrées"))
 
     # values written in the game's own ebx (after the mods)
@@ -378,7 +396,7 @@ def main():
     base = zipfile.ZipFile(a.base) if a.base else None
     tocs = {}
     if base:
-        root = next(n.split("/romfs/")[0] + "/romfs/" for n in base.namelist() if "/romfs/" in n)
+        root = broot = next(n.split("/romfs/")[0] + "/romfs/" for n in base.namelist() if "/romfs/" in n)
         cas = bytearray(base.read(root + CAS))
         for n in base.namelist():
             if n.endswith(".toc"): tocs[n[len(root):]] = base.read(n)
@@ -386,12 +404,21 @@ def main():
     def toc(t):
         if t not in tocs: tocs[t] = src.toc(t)
         return tocs[t]
-    def put(data):
-        while len(cas) % 16: cas.append(0)
-        off = len(cas); cas.extend(data); return off, len(data)
+    def put(data, c=None):
+        c = cas if c is None else c
+        while len(c) % 16: c.append(0)
+        off = len(c); c.extend(data); return off, len(data)
 
-    placed = {}
-    for g, (data, n) in chunk_ops.items(): placed[("chunk", g)] = put(fbblocks.encode_stored(data))
+    # the legacy chunks (read at boot) in their own cas, the rest in CAS
+    lcas, lid, extra = None, None, {}
+    if legacy_ids:
+        lid = cas_id_of(a.legacy_cas, src.toc("Data/layout.toc"))
+        lcas = bytearray(base.read(root + a.legacy_cas)[:a.legacy_cas_size]) if base and root + a.legacy_cas in base.namelist() else bytearray()
+        lcas.extend(bytes(a.legacy_cas_size - len(lcas)))
+    placed, cas_of = {}, {}
+    for g, (data, n) in chunk_ops.items():
+        if g in legacy_ids: placed[("chunk", g)] = put(fbblocks.encode_stored(data), lcas); cas_of[("chunk", g)] = lid
+        else: placed[("chunk", g)] = put(fbblocks.encode_stored(data))
     for n, data in ebx_ops.items(): placed[("ebx", n)] = put(fbblocks.encode_stored(data))
     nb = 0
     for (t, bi), brows in sorted(index.items()):
@@ -407,7 +434,7 @@ def main():
                     man = src.manifest(t, bi)
                     if man is None: raise SystemExit(f"{r[3]}: changes size, and there is no manifest for {t} {bi}")
                 man = manifest_set_size(man, "ebx", i, len(ebx_ops[key[1]]))
-            off, st = placed[key]; items[i + 1] = (CAS_ID, off, st, items[i + 1][3]); hit = True
+            off, st = placed[key]; items[i + 1] = (cas_of.get(key, CAS_ID), off, st, items[i + 1][3]); hit = True
         if man is not None:
             off, st = put(man); items[0] = (CAS_ID, off, st, items[0][3])
         if hit: tocs[t] = fbtoc.replace_block(toc(t), bi, items); nb += 1
@@ -420,7 +447,7 @@ def main():
         tab = fbtoc.chunk_table(d); hit = [g for g in chunk_ops if g in tab]
         if not hit: continue
         d = bytearray(d)
-        for g in hit: fbtoc.set_chunk(d, tab[g], CAS_ID, *placed[("chunk", g)]); n_tab += 1
+        for g in hit: fbtoc.set_chunk(d, tab[g], cas_of.get(("chunk", g), CAS_ID), *placed[("chunk", g)]); n_tab += 1
         tocs[t] = bytes(d); tabbed.update(hit)
     lost = [chunk_ops[g][1] for g in chunk_ops if g not in tabbed and not where.get(("chunk", g))]
     if lost: raise SystemExit(f"chunks listed nowhere (no bundle, no chunk table): {lost}")
@@ -428,6 +455,11 @@ def main():
     with zipfile.ZipFile(a.out, "w", zipfile.ZIP_DEFLATED) as o:
         o.writestr(root + CAS, bytes(cas))
         for t, b in sorted(tocs.items()): o.writestr(root + t, b)
+        if lcas is not None: o.writestr(root + a.legacy_cas, bytes(lcas))
+        for n in base.namelist() if base else []:   # the base's other files as they are
+            r = n[len(broot):]
+            if n.startswith(broot) and r and not n.endswith("/") and r != CAS and r not in tocs and not (lcas is not None and r == a.legacy_cas):
+                o.writestr(root + r, base.read(n))
     rep = os.path.splitext(a.out)[0] + "-rapport.tsv"
     with open(rep, "w") as f:
         for r in report: f.write("\t".join(r) + "\n")

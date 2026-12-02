@@ -86,7 +86,7 @@ def main():
     base = zipfile.ZipFile(a.base) if a.base else None
     tocs = {}
     if base:
-        root = next(n.split("/romfs/")[0] + "/romfs/" for n in base.namelist() if "/romfs/" in n)
+        root = broot = next(n.split("/romfs/")[0] + "/romfs/" for n in base.namelist() if "/romfs/" in n)
         cas = bytearray(base.read(root + CAS))
         for n in base.namelist():
             if n.startswith(root) and n.endswith(".toc"): tocs[n[len(root):]] = base.read(n)
@@ -149,6 +149,9 @@ def main():
     with zipfile.ZipFile(a.out, "w", zipfile.ZIP_DEFLATED) as o:
         o.writestr(root + CAS, bytes(cas))
         for t, b in sorted(tocs.items()): o.writestr(root + t, b)
+        for n in base.namelist() if base else []:   # the base's other files (fifamod2nx --legacy's cas) as they are
+            r = n[len(broot):]
+            if n.startswith(broot) and r and not n.endswith("/") and r != CAS and r not in tocs: o.writestr(root + r, base.read(n))
     print(f"{len(new_chunks)} textures, {n_tab} chunk table records, {len(relocate)} bundles; {len(tocs)} tocs -> {a.out}")
 
 
