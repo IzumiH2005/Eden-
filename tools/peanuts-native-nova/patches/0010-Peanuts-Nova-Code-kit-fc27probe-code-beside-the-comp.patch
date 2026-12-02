@@ -1,4 +1,4 @@
-From a5b09199005247e1a4bdb283651a584e9acad0b3 Mon Sep 17 00:00:00 2001
+From f52bea00753abc5c11b0061c5a2aff030bf4b5f2 Mon Sep 17 00:00:00 2001
 From: nova <nova@localhost>
 Date: Wed, 2 Dec 2026 06:58:10 +0000
 Subject: [PATCH 10/10] Peanuts Nova: Code kit (fc27probe code) beside the
@@ -9,14 +9,14 @@ ships them), every .nro / .nrr / .nrs, the layout.toc and initfs files, the RomF
 listing and info.txt (packages, versions, each NSO's build id and SHA-256): what a
 subsdk module hooking the game's file system is built from.
 ---
- .../dev/nxnative/android/MainActivity.java    | 22 +++++-
+ .../dev/nxnative/android/MainActivity.java    | 23 +++++-
  .../main/java/dev/peanuts/ui/GameSheet.java   |  2 +-
- .../nxnative/android/ModAnalysisService.java  | 41 ++++++-----
- dm/tools/fc27probe.py                         | 72 ++++++++++++++++++-
- 4 files changed, 114 insertions(+), 23 deletions(-)
+ .../nxnative/android/ModAnalysisService.java  | 41 +++++-----
+ dm/tools/fc27probe.py                         | 79 ++++++++++++++++++-
+ 4 files changed, 122 insertions(+), 23 deletions(-)
 
 diff --git a/android/app/src/main/java/dev/nxnative/android/MainActivity.java b/android/app/src/main/java/dev/nxnative/android/MainActivity.java
-index 48ed78dc..0d68442a 100644
+index 48ed78dc..5e5d7f28 100644
 --- a/android/app/src/main/java/dev/nxnative/android/MainActivity.java
 +++ b/android/app/src/main/java/dev/nxnative/android/MainActivity.java
 @@ -1599,8 +1599,8 @@ public final class MainActivity extends Activity {
@@ -30,7 +30,7 @@ index 48ed78dc..0d68442a 100644
                          }).setNegativeButton("Annuler", null).show())
                  .setNegativeButton("Annuler", null).show();
      }
-@@ -1624,6 +1624,24 @@ public final class MainActivity extends Activity {
+@@ -1624,6 +1624,25 @@ public final class MainActivity extends Activity {
                  .setNegativeButton("Annuler", null).show();
      }
  
@@ -38,10 +38,11 @@ index 48ed78dc..0d68442a 100644
 +     *  the layout.toc and initfs files and the exact versions, in one zip: what the FC mod manager (a subsdk module hooking the game's file system) is built from */
 +    public static void novaCode(android.app.Activity a, File nup, String titleId, String name) {
 +        new AlertDialog.Builder(a).setTitle("Kit code")
-+                .setMessage("Copie hors de " + name + " son code tel que le jeu le livre (main, sdk, main.npdm de la version installée, pas la traduction de Peanuts), "
-+                        + "les modules .nro / .nrs, les tables layout.toc, les fichiers initfs et les versions exactes. C'est la base du gestionnaire de mods FC.\n\n"
-+                        + "Résultat : un zip de quelques centaines de Mo au plus dans Download/PeanutsNova-modding, à envoyer. À refaire après chaque mise à jour du jeu. "
-+                        + "Durée : une à quelques minutes. Fichiers du jeu : pour ton usage, à ne pas partager.")
++                .setMessage("Copie hors de " + name + " seulement ce qui manque au gestionnaire de mods FC : son code principal tel que le jeu le livre "
++                        + "(main et main.npdm de la version installée, pas la traduction de Peanuts), les fichiers initfs et les versions exactes. "
++                        + "Le reste est déjà dans le kit modding complet.\n\n"
++                        + "Résultat : un zip de quelques dizaines de Mo dans Download/PeanutsNova-modding, à envoyer. À refaire après chaque mise à jour du jeu. "
++                        + "Durée : une minute environ. Fichiers du jeu : pour ton usage, à ne pas partager.")
 +                .setPositiveButton("Créer le kit code", (d, w) -> {
 +                    if (android.os.Build.VERSION.SDK_INT >= 33 && a.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
 +                        a.requestPermissions(new String[] {android.Manifest.permission.POST_NOTIFICATIONS}, 7301);
@@ -190,7 +191,7 @@ index ad332139..d018f3e5 100644
                          if (done[0] || Thread.currentThread().isInterrupted()) return;
                          nm.notify(NOTE, note(name, what, (int) (100 * d / t)));
 diff --git a/dm/tools/fc27probe.py b/dm/tools/fc27probe.py
-index 6191f29c..525ca203 100644
+index 6191f29c..69c3f639 100644
 --- a/dm/tools/fc27probe.py
 +++ b/dm/tools/fc27probe.py
 @@ -18,6 +18,10 @@ small parts modding work needs, so nothing of the 31.8 GB game has to leave the
@@ -198,9 +199,9 @@ index 6191f29c..525ca203 100644
        legacy files: the chunks the ChunkFileCollector ebx name, found by decoding them with ooz), legacy.tsv, legacy/ (the decoded collectors and
        their manifests), every small RomFS file but the .cas and .toc (files/<path>), README.txt
 +  python fc27probe.py code <game.nup | dump folder> <out folder>
-+      code.zip, what a code mod (an exlaunch-style subsdk module hooking the game) is built from: the exefs of the package that runs (main, sdk,
-+      subsdk*, rtld, main.npdm: the original NSOs, as the cartridge or update has them, not Peanuts's translation), every .nro / .nrr / .nrs of the
-+      RomFS, the layout.toc files, the initfs files, listing.tsv and info.txt (packages, versions, each NSO's build id and SHA-256)
++      code.zip, only what the FC mod manager (an exlaunch-style subsdk module hooking Frostbite's file system) still needs from the game:
++      main and main.npdm of the package that runs (the original NSO, not Peanuts's translation), the initfs files, and info.txt (packages,
++      versions, each exefs file's size, SHA-256 and build id, each layout.toc's and module's SHA-256: the full kit already has those files)
  
  The .nup is read with Peanuts Native's own reader (nup.py, beside this file, GPL-3.0-or-later), which needs a zstd module: Python 3.14's
  compression.zstd, else `pip install backports.zstd`. Frostbite formats after Peanuts Native's dm/gfx/tools/frostbite.py. The kit decodes Oodle blocks with ooz
@@ -212,13 +213,14 @@ index 6191f29c..525ca203 100644
          else:
              sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
              import nup
-@@ -494,12 +499,75 @@ Not in the kit: bundle chunks (texture and mesh data), res types {' '.join(sorte
+@@ -494,12 +499,82 @@ Not in the kit: bundle chunks (texture and mesh data), res types {' '.join(sorte
      print(f"done: {total} spans, {pos >> 20} MiB, {time.time() - t0:.0f} s -> {zp}", flush=True)
  
  
 +def cmd_code(src, out):
-+    """The game's code as it ships (the exefs NSOs and npdm) with the RomFS files a code mod's hooks need to name, for building a subsdk module"""
-+    import hashlib, time, shutil
++    """Only what the FC mod manager needs that the complete kit does not hold: main and main.npdm as the game ships them, the initfs files;
++    the other exefs files, the layout.toc files and the .nro / .nrr / .nrs only named in info.txt (size, SHA-256, build id)"""
++    import hashlib, time
 +    os.makedirs(out, exist_ok=True); zp = os.path.join(out, "code.zip"); t0 = time.time()
 +    exe = []   # (name, opener)
 +    if src.nup is None:
@@ -232,50 +234,56 @@ index 6191f29c..525ca203 100644
 +                n = f"{rel}/{f}" if rel else f
 +                exe.append((n, lambda n=n: src.nup.open(src.nup.find(n, src.exefs))))
 +    if not exe: print("warning: this package has no exefs (an update without code?): only the RomFS part", flush=True)
++    keep_exe = lambda n: n in ("main", "main.npdm")
 +    files = src.files()
-+    want = [(r, z) for r, z, _ in files if re.search(r"\.(nro|nrr|nrs)$", r, re.I) or r.endswith("layout.toc") or re.search(r"(^|/)initfs[^/]*$", r)]
-+    total = len(exe) + len(want); n = 0; info = []
++    keep = [(r, z) for r, z, _ in files if re.search(r"(^|/)initfs[^/]*$", r)]
++    named = [(r, z) for r, z, _ in files if re.search(r"\.(nro|nrr|nrs)$", r, re.I) or r.endswith("layout.toc")]
++    total = len(exe) + len(keep) + len(named); n = 0; info = []
 +    info.append(f"source\t{src.desc}")
 +    if src.nup is not None:
 +        for p in src.nup.packages: info.append(f"package\t{p!r}\tselector={p.selector}\texefs={'yes' if p.exefs != 0xFFFFFFFF else 'no'}")
 +        pk = src.nup.default(); info.append(f"running\t{pk!r}\tversion={pk.version}\t(0x{pk.version:x}, display {pk.version >> 26}.{(pk.version >> 20) & 63}.{(pk.version >> 16) & 15})")
 +    print(f"progress 0 {total} code", flush=True)
++
++    def copy(f, o):   # the file's size, SHA-256 and first 0x100 bytes; written to o when there is one
++        h = hashlib.sha256(); size = 0; head = b""
++        while True:
++            b = f.read(4 << 20)
++            if not b: break
++            if size < 0x100: head += b[:0x100 - size]
++            h.update(b); size += len(b)
++            if o is not None: o.write(b)
++        return size, h.hexdigest(), head
++
 +    with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as z:
 +        for name, op in exe:
-+            h = hashlib.sha256(); size = 0; head = b""
-+            zi = zipfile.ZipInfo(f"exefs/{name}", time.localtime()[:6]); zi.compress_type = zipfile.ZIP_DEFLATED
-+            with op() as f, z.open(zi, "w", force_zip64=True) as o:
-+                while True:
-+                    b = f.read(4 << 20)
-+                    if not b: break
-+                    if size < 0x100: head += b[:0x100 - size]
-+                    h.update(b); o.write(b); size += len(b)
-+            line = f"exefs\t{name}\t{size}\tsha256={h.hexdigest()}"
++            with op() as f:
++                if keep_exe(name):
++                    zi = zipfile.ZipInfo(f"exefs/{name}", time.localtime()[:6]); zi.compress_type = zipfile.ZIP_DEFLATED
++                    with z.open(zi, "w", force_zip64=True) as o: size, sha, head = copy(f, o)
++                else: size, sha, head = copy(f, None)
++            line = f"exefs\t{name}\t{size}\tsha256={sha}\t{'in the zip' if keep_exe(name) else 'named only'}"
 +            if head[:4] == b"NSO0": line += f"\tbuild_id={head[0x40:0x60].hex()}\tflags={struct.unpack_from('<I', head, 0xC)[0]:#x}"
 +            elif head[:4] == b"META": line += "\tnpdm"
 +            info.append(line); n += 1; print(f"progress {n} {total} code", flush=True)
-+        for rel, size in want:
-+            h = hashlib.sha256()
++        for rel, size in keep:
 +            zi = zipfile.ZipInfo(f"romfs/{rel}", time.localtime()[:6]); zi.compress_type = zipfile.ZIP_DEFLATED
-+            with src.open(rel) as f, z.open(zi, "w", force_zip64=True) as o:
-+                while True:
-+                    b = f.read(4 << 20)
-+                    if not b: break
-+                    h.update(b); o.write(b)
-+            info.append(f"romfs\t{rel}\t{size}\tsha256={h.hexdigest()}"); n += 1; print(f"progress {n} {total} code", flush=True)
-+        z.writestr("listing.tsv", "path\tsize\tstored\n" + "".join(f"{r}\t{s_}\t{k}\n" for r, s_, k in files))
++            with src.open(rel) as f, z.open(zi, "w", force_zip64=True) as o: _, sha, _ = copy(f, o)
++            info.append(f"romfs\t{rel}\t{size}\tsha256={sha}\tin the zip"); n += 1; print(f"progress {n} {total} code", flush=True)
++        for rel, size in named:
++            with src.open(rel) as f: _, sha, _ = copy(f, None)
++            info.append(f"romfs\t{rel}\t{size}\tsha256={sha}\tnamed only"); n += 1; print(f"progress {n} {total} code", flush=True)
 +        z.writestr("info.txt", "\n".join(info) + "\n")
 +        z.writestr("README.txt", f"""Kit code Peanuts Nova ({src.desc})
 +fc27probe code, {time.strftime('%Y-%m-%d %H:%M')}
 +
-+exefs/       the code of the package that runs, as the game ships it (NSO files: main, sdk, subsdk*, rtld; main.npdm)
-+romfs/       every .nro / .nrr / .nrs, every layout.toc, the initfs files
-+listing.tsv  every RomFS file, its size and how the .nup stores it
-+info.txt     packages and versions, each file's size and SHA-256, each NSO's build id
++exefs/    main and main.npdm of the package that runs, as the game ships them (not Peanuts's translation)
++romfs/    the initfs files
++info.txt  packages and versions; size, SHA-256 and build id of every exefs file; SHA-256 of the layout.toc files and modules (named only)
 +Game files: for your own modding only, not to be shared.
 +""")
 +    print(f"progress {total} {total} code", flush=True)
-+    print(f"done: {len(exe)} exefs files, {len(want)} RomFS files, {os.path.getsize(zp) >> 20} MiB, {time.time() - t0:.0f} s -> {zp}", flush=True)
++    print(f"done: {sum(keep_exe(e) for e, _ in exe)} exefs files, {len(keep)} RomFS files, {os.path.getsize(zp) >> 20} MiB, {time.time() - t0:.0f} s -> {zp}", flush=True)
 +
 +
  def main():

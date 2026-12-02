@@ -100,19 +100,19 @@ tessellation, de géométrie et de mesh. Pas besoin de refaire la préparation. 
 geometry) : `1` par défaut, `2` toutes les opérations de tous les stades (traduction exacte, plus lent), `0` coupé.
 La ligne `precise positions` du journal compte les modules touchés.
 
-**Kit code** (bouton **Plus…** de la fenêtre de l'analyse, patch 0010) : le code du jeu tel qu'il est livré, pour
-construire le gestionnaire de mods FC (un module subsdk qui s'accroche au système de fichiers de Frostbite). Lance
-`fc27probe.py code` et écrit `Download/PeanutsNova-modding/<titre>-code-<date>.zip` :
+**Kit code** (bouton **Plus…** de la fenêtre de l'analyse, patch 0010) : seulement ce qui manque au gestionnaire de
+mods FC (un module subsdk qui s'accroche au système de fichiers de Frostbite) et que le kit modding complet n'a pas.
+Lance `fc27probe.py code` et écrit `Download/PeanutsNova-modding/<titre>-code-<date>.zip` (quelques dizaines de Mo) :
 
-| Dossier du zip | Contenu |
+| Dans le zip | Contenu |
 |---|---|
-| `exefs/` | `main`, `sdk`, `subsdk*`, `rtld`, `main.npdm` du paquet qui tourne (la mise à jour la plus haute) : les NSO d'origine, pas la traduction de Peanuts |
-| `romfs/` | chaque `.nro` / `.nrr` / `.nrs` (dont `Engine.Render.Core2.PlatformNvn.nrs`), chaque `layout.toc`, les fichiers `initfs` |
-| `listing.tsv` | chaque fichier RomFS, sa taille et son stockage dans le `.nup` |
-| `info.txt` | paquets et versions (numéro et affichage), taille et SHA-256 de chaque fichier, build ID de chaque NSO |
+| `exefs/` | `main` et `main.npdm` du paquet qui tourne (la mise à jour la plus haute) : le NSO d'origine, pas la traduction de Peanuts |
+| `romfs/` | les fichiers `initfs` (`Data/initfs_NX`, `Patch/initfs_NX`) |
+| `info.txt` | paquets et versions (numéro et affichage) ; taille, SHA-256 et build ID de chaque fichier exefs ; SHA-256 des `layout.toc` et des modules `.nro` / `.nrs` |
 
-À refaire après chaque mise à jour du jeu. Ce sont des fichiers du jeu : pour son propre usage, à ne pas partager ni
-mettre dans un dépôt.
+`sdk`, `subsdk*`, `rtld`, les `layout.toc` (déjà dans le kit complet) et les modules de rendu `.nro` / `.nrs` sont
+seulement nommés dans `info.txt`, pas copiés. À refaire après chaque mise à jour du jeu. Ce sont des fichiers du jeu :
+pour son propre usage, à ne pas partager ni mettre dans un dépôt.
 
 ## Installer et récupérer ses jeux
 
