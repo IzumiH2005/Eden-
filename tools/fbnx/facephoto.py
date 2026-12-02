@@ -269,17 +269,6 @@ if BEARD > 0 and (hair > .5).any():
     fw = U[454, 0] - U[234, 0]; cx = U[[13, 14, 0, 17]][:, 0].mean()
     nose_y = U[NOSE_BASE][:, 1].mean(); lipt = U[0, 1]; chin_y = U[152, 1]
     lipsz = poly(LIPS_OUT, int(2 * K))
-    # the moustache overhangs the upper lip: on the photos it hides the lip's top, so the lip's landmarks sit at the moustache's edge,
-    # but EA's upper lip (on the mesh) is thicker than a thin lip under a moustache: a band of bare lip would show.  The moustache
-    # goes on over the upper lip's outer part (OVH of the way to its inner contour), tapering out before the corners
-    OVH = .5
-    up_out, up_in = [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291], [78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308]
-    ovh = np.zeros((R, R), np.uint8)
-    cv2.fillPoly(ovh, [np.round(np.concatenate([U[up_out], (U[up_out] * (1 - OVH) + U[up_in] * OVH)[::-1]])).astype(np.int32)], 1)
-    ovh_x = np.clip((.42 * (U[291, 0] - U[61, 0]) - np.abs(xx - cx)) / (.14 * (U[291, 0] - U[61, 0])), 0, 1)
-    ovh = cv2.GaussianBlur(ovh.astype(np.float32) * ovh_x, (0, 0), .7 * K)
-    ovh_h = OVH * (U[13, 1] - U[0, 1])          # the band's depth at the middle (texels)
-    lipsz = lipsz * (1 - ovh)
     hz = np.clip(cv2.GaussianBlur(hair, (0, 0), 2 * K) * 1.4, 0, 1)
     hc = cv2.morphologyEx(hz, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (int(15 * K) | 1,) * 2))
     D = np.maximum(hz, .85 * cv2.GaussianBlur(hc, (0, 0), 3 * K))
@@ -322,10 +311,6 @@ if BEARD > 0 and (hair > .5).any():
         D = Dref * vb + D * (1 - vb)
         cv2.imwrite(os.path.join(W, 'dbg_beardref.png'), (cv2.resize(np.clip(Dref, 0, 1), (512, 512)) * 255).astype(np.uint8))
         print('beard density scanned from', BEARDREF)
-    # the moustache's density carried down over the band (its own, from just above the lip)
-    sh = max(1, int(round(ovh_h + 1 * K)))
-    Dd = np.zeros_like(D); Dd[sh:] = D[:-sh]
-    D = np.maximum(D, .95 * Dd * ovh)
     # the beard's shape (a full goatee and moustache over a three-day stubble): dense round the mouth, the chin and the jaw's
     # front (to about the pupils' lines); past it, down the jaw to the ears, thinning (lighter higher up); the cheeks and up to
     # the sideburns only a light stubble, a little thicker towards the jaw, none on the cheekbones
@@ -341,6 +326,17 @@ if BEARD > 0 and (hair > .5).any():
     ul = np.clip((.62 * mw - np.abs(xx - cx)) / (.15 * mw), 0, 1) * (yy > U[17, 1] + 1 * K) * (yy < (U[17, 1] + chin_y) / 2 + 4 * K)
     ul = cv2.GaussianBlur(ul.astype(np.float32), (0, 0), 2 * K)
     D = np.maximum(D, (.5 + .45 * np.clip(1.4 - np.abs(xx - cx) / (.16 * mw), 0, 1)) * ul)
+    # the moustache's sides come down from the mouth's corners to the chin hugging the lips (the photos' hair right at the lips is
+    # cut off with the lips, and EA's mouth is wider: bare skin would show beside the lower lip): a dense band round the lower
+    # lip's outer half and a strip down from each corner
+    ring = poly(LIPS_OUT, int(10 * K)) * (1 - poly(LIPS_OUT)) * (yy > U[[61, 291], 1].mean() - 2 * K)
+    desc = ring * np.clip((dxa - .2 * mw) / (.12 * mw), 0, 1)
+    for c in (61, 291):
+        x0 = U[c, 0] + np.sign(U[c, 0] - cx) * .02 * mw
+        desc = np.maximum(desc, np.clip((.11 * mw - np.abs(xx - x0)) / (.05 * mw), 0, 1)
+                          * (yy > U[c, 1] - 1 * K) * (yy < (U[17, 1] + chin_y) / 2 + 6 * K))
+    desc = cv2.GaussianBlur(desc.astype(np.float32), (0, 0), 1.2 * K) * (1 - poly(LIPS_OUT))
+    D = np.maximum(D, .85 * desc)
     Dm = np.clip(D * 1.6, 0, 1)
     rng = np.random.default_rng(23)
     # skin under the beard
@@ -368,7 +364,7 @@ if BEARD > 0 and (hair > .5).any():
     mw = U[291, 0] - U[61, 0]
     for i in range(n):
         x, y = px[i], py[i]; dx = x - cx
-        must_m = nose_y < y < lipt + 2 * K + ovh_h and abs(dx) < .75 * mw
+        must_m = nose_y < y < lipt + 2 * K and abs(dx) < .75 * mw
         if must_m:
             v = (np.sign(dx) * min(1, abs(dx) / (.3 * mw)) * .8, 1.); jit = .25; ln = rng.uniform(2.5, 5)
         elif y > chin_y:
@@ -393,7 +389,7 @@ if BEARD > 0 and (hair > .5).any():
         cv2.polylines(colc, [pi], False, col, t, cv2.LINE_8, 4)
     bcov = cv2.resize(covc, (R, R), interpolation=cv2.INTER_AREA) * .93
     hcol = cv2.resize(colc, (R, R), interpolation=cv2.INTER_AREA) / np.maximum(bcov / .93, 1e-3)[..., None]
-    bcov *= 1 - cv2.GaussianBlur(poly(LIPS_OUT, -int(1 * K)) * (1 - (ovh > .5)), (0, 0), 1 * K)   # the band's lower edge: sharp-ish
+    bcov *= 1 - cv2.GaussianBlur(poly(LIPS_OUT, -int(1 * K)), (0, 0), 1 * K)
     res_lab = res_lab * (1 - bcov[..., None]) + hcol * bcov[..., None]
     cv2.imwrite(os.path.join(W, 'dbg_beard.png'), (cv2.resize(np.dstack([D, bcov, Dm]), (512, 512)) * 255).astype(np.uint8))
     print('beard: drawn', n, 'hairs, mean coverage', round(float(bcov[D > .5].mean()), 2), 'skin L', round(sL, 1))
