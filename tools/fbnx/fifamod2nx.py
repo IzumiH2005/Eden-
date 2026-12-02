@@ -263,7 +263,12 @@ def layout_cas_files(d, add=None):
     files = [struct.unpack_from("<HIH", body, i) for i in range(0, n, 8)]
     if add is None: return files
     if add in files: return bytes(d)
-    out = bytearray(d); new = body + struct.pack("<HIH", *add)
+    # the game finds a chunk's files by binary search (equal_range on u64 = number | pi << 16 | layer << 48, main 0x9a4d8d0): the
+    # list stays sorted, an entry out of place is never found (its cas missing from the mounted files: the boot crash again)
+    ents = [body[i:i + 8] for i in range(0, n, 8)]
+    if ents != sorted(ents, key=lambda e: struct.unpack("<Q", e)[0]): raise SystemExit("layout.toc: the cas list is not sorted as expected")
+    ents.append(struct.pack("<HIH", *add)); ents.sort(key=lambda e: struct.unpack("<Q", e)[0])
+    out = bytearray(d); new = b"".join(ents)
     rep = _leb_enc(len(new)) + new; out[lp:lp + ll + n] = rep; delta = len(rep) - (ll + n)
     for ap, al, an in reversed(stack):   # inner first: an outer length sits before, untouched by the inner splices
         enc = _leb_enc(an + delta); out[ap:ap + al] = enc; delta += len(enc) - al
