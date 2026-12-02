@@ -178,8 +178,8 @@ def convert_meshset(pc, meta, name=None):
             if struct.unpack_from("<H", h, a + 0x15A)[0] > 4: struct.pack_into("<H", h, a + 0x15A, 4)
         if len(nvs) != 1 or len(lays) != 1: raise ValueError("MeshSet: sections with different vertex counts or layouts")
         nv = nvs.pop(); src, take = lays.pop()
-        ibd = data[doff:doff + ib]
-        vbd = data[doff + ((ib + 15) & ~15):][:vb]
+        vbd = data[doff:doff + vb]                                   # each level: its vertex streams first (padded to 16),
+        ibd = data[doff + ((vb + 15) & ~15):][:ib]                   # then its 16 bit indices
         if len(vbd) < sum(sz for u, f, sz in src) * nv: raise ValueError("MeshSet: vertex buffer cut short")
         ps = _streams(vbd, src, nv)
         nvb = bytearray()
@@ -191,7 +191,7 @@ def convert_meshset(pc, meta, name=None):
         while len(out) % 16: out.append(0)
         struct.pack_into("<I", h, L + 0x6C, len(nvb)); struct.pack_into("<I", h, L + 0x90, len(out))
         struct.pack_into("<I", h, L + 0xB0, name_hash(full + f"_lod{li}"))
-        out += ibd; _pad16(out); out += nvb
+        out += nvb; out += ibd; _pad16(out)
     return bytes(h) + bytes(out), struct.pack("<IIQ", rel, rsz, len(out))
 
 

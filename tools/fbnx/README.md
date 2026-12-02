@@ -140,8 +140,8 @@ MeshSet (cheveux, haircap) PC → Switch (`convert_meshset`), vérifié sur les 
   renommer = réécrire ces chaînes à la fin de l'en-tête et déplacer la table de relocation.
 - hash djb2-xor (`h = (h*33) ^ c`, graine 5381) : 0x78 = nom complet, niveau +0xb0 = nom complet + `_lodN`,
   section +0x154 = matériau. 0xa4 : 0x784 → 0x785.
-- sommets en SoA (un flux par attribut, collés ; seul le format 25 est aligné sur 8 ; total arrondi à 16), indices u16
-  arrondis à 16 puis les sommets. Flux PC (usages) 1, 2, 3, 4, 5, 30, 33, 34, 52 → Switch 1, 2, 4, 30, 33, 34, 52.
+- par niveau : d'abord les sommets en SoA (un flux par attribut, collés ; seul le format 25 est aligné sur 8 ; total
+  arrondi à 16), puis les indices u16 (arrondis à 16). Flux PC (usages) 1, 2, 3, 4, 5, 30, 33, 34, 52 → Switch 1, 2, 4, 30, 33, 34, 52.
 - par section (pas 0x170) : +0x2e 0x338 → 0x32c, déclarations A (+0x80) et B (+0xe4 = A + l'entrée (21, 3, 12)),
   16 × {usage, format, 0, flux}, **entrées vides `00 00 FF 00`**, strides en +0x40, nombres en +0x60 ; +0x15a = max
   d'influences (≤ 4). Les floats en +0x68 et l'identifiant en +0x148 restent ceux du PC.
