@@ -7,13 +7,17 @@ triangle faces the camera and by resolution, de-lit (their slow lighting replace
 the result replaces the game texture inside the face (but not under hair over the forehead: the hair mesh draws it), keeping EA's eyelids (the eyeballs are separate meshes), nostril detail and pores.
 Facial hair (darker than the local skin around the mouth and chin) also darkens the specmask, as EA does for the eyebrows.
 
-  python facephoto.py <workdir> photo1 [photo2 ...]
+  python facephoto.py <workdir> photo1 [photo2 ...] [--taper=PX]
+  --taper=PX  a taper/fade haircut: the short hair EA paints on the scalp carried PX texels (at 512) further down the sides
+              (temples, sideburns, around the ears; not the forehead nor the ears), as stubble thinning out downwards; matte in the
+              specmask.  Without it the sides stop where the game's texture stops, which can show skin under the hair mesh's edge.
   workdir holds the photos and their .lm.npy, color_bc1.png (the game's texture decoded) and its .lm.npy, specmask_bc4.png
   -> new_color.png, new_specmask.png (512x512, for facetex.py) and dbg_*.png"""
 import sys, os, numpy as np, cv2
 from scipy.spatial import Delaunay
 
-W = sys.argv[1]; photos = sys.argv[2:]
+W = sys.argv[1]; photos = [a for a in sys.argv[2:] if not a.startswith('--')]
+TAPER = next((float(a.split('=')[1]) for a in sys.argv[2:] if a.startswith('--taper=')), 0)
 R = 1024; K = R / 512
 game = cv2.cvtColor(cv2.imread(os.path.join(W, 'color_bc1.png')), cv2.COLOR_BGR2RGB)
 gameR = cv2.resize(game, (R, R), interpolation=cv2.INTER_CUBIC).astype(np.float32) / 255
@@ -64,7 +68,9 @@ for p in photos:
     wt = np.clip((facing - 0.25) / 0.6, 0, 1) ** 2 * (0.3 + 0.7 * dens)
     w = np.zeros(R * R, np.float32); w[inside] = wt[simp[inside]]
     w = cv2.GaussianBlur(w.reshape(R, R), (0, 0), 6 * K)
-    per.append((p, warped, w))
+    dm = np.zeros(R * R, np.float32); dm[inside] = (a_ph / a_uv)[simp[inside]]
+    dm = cv2.GaussianBlur(dm.reshape(R, R), (0, 0), 6 * K)
+    per.append((p, warped, w, dm))
     print(p, 'mean weight in face', float(w[poly(OVAL) > 0].mean()))
 
 # ---- de-lighting and colour matching, per photo, in Lab ----
@@ -88,8 +94,9 @@ def polyfit_field(img, mask, deg=2):
     X, Y = np.meshgrid(np.arange(R) / R - .5, np.arange(R) / R - .5)
     return terms(X, Y) @ c
 
-out_lab = np.zeros((R, R, 3), np.float32); wsum = np.zeros((R, R), np.float32); cov = sum(w for _, _, w in per)
-for p, warped, w in per:
+out_lab = np.zeros((R, R, 3), np.float32); wsum = np.zeros((R, R), np.float32); cov = sum(w for _, _, w, _ in per)
+hf_sum = np.zeros((R, R, 3), np.float32); hf_w = np.zeros((R, R), np.float32)
+for p, warped, w, dm in per:
     L = lab(warped); valid = (w > 0.05) & (warped.sum(-1) > 0)
     m = skin * valid
     # specular sheen: much brighter than the local skin and less saturated -> excluded and down-weighted
@@ -106,7 +113,15 @@ for p, warped, w in per:
     L[..., 0] = np.where(L[..., 0] > Lb + 4, Lb + 4 + (L[..., 0] - Lb - 4) * 0.25, L[..., 0])
     ww = w * (1 - 0.8 * spec)
     out_lab += L * ww[..., None]; wsum += ww
+    # fine detail (pores, hairs, creases): taken from the sharpest photo only, not averaged (the photos never align to the pixel,
+    # an average of several is a blur): weight = blend weight x (photo pixels per UV pixel)^4
+    hw = ww * np.clip(dm, 0, 2) ** 4 * valid
+    hf_sum += (L - cv2.GaussianBlur(L, (0, 0), 1.6 * K)) * hw[..., None]; hf_w += hw
 photo_lab = out_lab / np.maximum(wsum, 1e-6)[..., None]
+eps = 1e-3 * hf_w.max()
+avg_hf = photo_lab - cv2.GaussianBlur(photo_lab, (0, 0), 1.6 * K)
+photo_lab = photo_lab - avg_hf + (hf_sum + avg_hf * eps) / (hf_w + eps)[..., None]
+print('fine detail from the sharpest photos: mean density weight', round(float((hf_w / np.maximum(wsum, 1e-6))[skin > .5].mean()), 3))
 
 # ---- facial hair: darker than the surrounding skin, in the lower face, outside the lips ----
 base = photo_lab[..., 0]
@@ -159,6 +174,29 @@ for i in [98, 327, 79, 309, 2, 97, 326]: cv2.circle(nos, tuple(np.round(U[i]).as
 nos = cv2.GaussianBlur(nos, (0, 0), 3 * K)
 gd = np.minimum(0, gL[..., 0] - cv2.GaussianBlur(gL[..., 0], (0, 0), 5 * K))
 res_lab[..., 0] += gd * nos * alpha
+
+# ---- taper / fade: the scalp's short hair carried down the sides ----
+taper = np.zeros((R, R), np.float32)
+if TAPER > 0:
+    fw = U[454, 0] - U[234, 0]; cx = (U[454, 0] + U[234, 0]) / 2
+    sk_L = np.median(gL[..., 0][skin > .5])
+    ea_hair = np.clip((sk_L - gL[..., 0] - 8) / 15, 0, 1); ea_hair[int(U[234, 1]):] = 0
+    ea_hair = cv2.morphologyEx(ea_hair, cv2.MORPH_OPEN, np.ones((int(3 * K),) * 2, np.uint8))
+    dist = cv2.distanceTransform((ea_hair < .5).astype(np.uint8), cv2.DIST_L2, 5)
+    taper = np.clip(1 - dist / (TAPER * K), 0, 1) ** 1.5 * (ea_hair < .5)
+    side = np.clip((np.abs(xx - cx) / fw - .36) / .08, 0, 1).astype(np.float32)
+    ears = np.zeros((R, R), np.float32)
+    for sgn in (-1, 1):
+        c = (int(cx + sgn * (cx - U[234, 0] + .093 * fw)), int(U[234, 1] + .031 * fw))
+        cv2.ellipse(ears, c, (int(.075 * fw), int(.155 * fw)), 0, 0, 360, 1, -1)
+    taper *= side * (1 - cv2.GaussianBlur(ears, (0, 0), 3 * K)) * (1 - cv2.GaussianBlur(poly(OVAL, int(3 * K)), (0, 0), 3 * K))
+    rng = np.random.default_rng(7)
+    grain = cv2.GaussianBlur(rng.random((R, R)).astype(np.float32), (0, 0), .6 * K); grain = (grain - grain.mean()) / grain.std()
+    amt = np.clip(taper * (1 + .35 * grain), 0, 1)
+    hair_L = np.median(gL[..., 0][ea_hair > .5]) if (ea_hair > .5).any() else 20
+    stub = res_lab.copy(); stub[..., 0] = hair_L + 8; stub[..., 1:] = res_lab[..., 1:] * .6 + gL[..., 1:][ea_hair > .5].mean(0) * .4 if (ea_hair > .5).any() else res_lab[..., 1:]
+    res_lab = res_lab * (1 - .85 * amt[..., None]) + stub * (.85 * amt[..., None])
+    print('taper: sides darkened over', int((taper > .1).sum() / K / K), 'texels (512)')
 res = cv2.cvtColor(res_lab.astype(np.float32), cv2.COLOR_LAB2RGB)
 res512 = cv2.resize(np.clip(res, 0, 1), (512, 512), interpolation=cv2.INTER_AREA)
 cv2.imwrite(os.path.join(W, 'new_color.png'), cv2.cvtColor((res512 * 255 + .5).astype(np.uint8), cv2.COLOR_RGB2BGR))
@@ -168,11 +206,32 @@ sp = cv2.imread(os.path.join(W, 'specmask_bc4.png'))[..., 2].astype(np.float32) 
 spR = cv2.resize(sp, (R, R), interpolation=cv2.INTER_CUBIC)
 sk_v = np.median(spR[skin > .5]); br_v = np.median(spR[browm > .5])
 print('specmask skin', sk_v, 'brows', br_v)
-spN = spR * (1 - hair * (1 - br_v / sk_v))
+spN = spR * (1 - hair * (1 - br_v / sk_v)) * (1 - .3 * taper)
 cv2.imwrite(os.path.join(W, 'new_specmask.png'), (cv2.resize(spN, (512, 512), interpolation=cv2.INTER_AREA) * 255 + .5).astype(np.uint8))
 cv2.imwrite(os.path.join(W, 'dbg_hair.png'), (cv2.resize(hair, (512, 512)) * 255).astype(np.uint8))
 cv2.imwrite(os.path.join(W, 'dbg_fhair.png'), (cv2.resize(fhair, (512, 512)) * 255).astype(np.uint8))
 cv2.imwrite(os.path.join(W, 'dbg_alpha.png'), (cv2.resize(alpha, (512, 512)) * 255).astype(np.uint8))
-for p, warped, w in per:
+for p, warped, w, _ in per:
     cv2.imwrite(os.path.join(W, f'dbg_warp_{p}.png'), cv2.cvtColor((cv2.resize(warped * w[..., None] ** .3, (512, 512)) * 255).astype(np.uint8), cv2.COLOR_RGB2BGR))
+
+# normal map (BC5: R = x, G = y; EA's convention measured on its own map: R ~ -dh/dx, G ~ +dh/dy, h the height, dark = deeper):
+# the photo's fine relief (lip creases, moustache and brow hairs, nostril rims) added over EA's map where the photo replaced the colour
+npath = os.path.join(W, 'normal_bc5.png')
+if os.path.exists(npath):
+    nm = cv2.imread(npath, cv2.IMREAD_UNCHANGED)
+    nx = cv2.resize(nm[..., 2], (R, R), interpolation=cv2.INTER_CUBIC).astype(np.float32) / 127.5 - 1
+    ny = cv2.resize(nm[..., 1], (R, R), interpolation=cv2.INTER_CUBIC).astype(np.float32) / 127.5 - 1
+    Lp = photo_lab[..., 0]
+    h = (Lp - cv2.GaussianBlur(Lp, (0, 0), 3 * K)) + 0.5 * (cv2.GaussianBlur(Lp, (0, 0), 1 * K) - cv2.GaussianBlur(Lp, (0, 0), 8 * K))
+    h = np.clip(h, -12, 12)
+    hairy = np.maximum(hair, browm * np.clip((skin_level - base) / 10, 0, 1))
+    gain = (0.010 + 0.015 * cv2.GaussianBlur(hairy, (0, 0), 1 * K)) * alpha * (1 - eyehole)
+    gx = cv2.Sobel(h, cv2.CV_32F, 1, 0, ksize=3) / 8; gy = cv2.Sobel(h, cv2.CV_32F, 0, 1, ksize=3) / 8
+    nx2 = nx - gain * gx * K; ny2 = ny + gain * gy * K
+    ln = np.sqrt(np.maximum(1, nx2 ** 2 + ny2 ** 2)); nx2 /= ln; ny2 /= ln
+    out = np.zeros((512, 512, 3), np.uint8)
+    out[..., 2] = np.clip((cv2.resize(nx2, (512, 512), interpolation=cv2.INTER_AREA) + 1) * 127.5 + .5, 0, 255)
+    out[..., 1] = np.clip((cv2.resize(ny2, (512, 512), interpolation=cv2.INTER_AREA) + 1) * 127.5 + .5, 0, 255)
+    cv2.imwrite(os.path.join(W, 'new_normal.png'), out)
+    print('normal: photo relief added, mean |change|', round(float(np.abs(out[..., 1:].astype(int) - nm[..., 1:3]).mean()), 2))
 print('done')
