@@ -1,8 +1,8 @@
-From c628eb1fe785bcd003fa581746f5f780c281ff8c Mon Sep 17 00:00:00 2001
+From 3ab8280d67cc7a3fdad685f9af1d6382fe671ab4 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Fri, 27 Nov 2026 17:25:34 +0000
-Subject: [PATCH 2/8] Peanuts Nova: 32-lane compute subgroups on the Xclipse's
- drivers
+Subject: [PATCH 02/10] Peanuts Nova: 32-lane compute subgroups on the
+ Xclipse's drivers
 
 DM_VK_SUBGROUP_SMALL (restart; default 1 on RADV and Samsung's driver):
 sg_plan pins the smallest subgroup size the shader library is right for
@@ -25,10 +25,10 @@ packs keep fitting.
  6 files changed, 17 insertions(+), 6 deletions(-)
 
 diff --git a/dm/gfx/vk_android/vka_auto.h b/dm/gfx/vk_android/vka_auto.h
-index 65c8dc70..385bd92a 100644
+index 9a3f10ae..17a5d583 100644
 --- a/dm/gfx/vk_android/vka_auto.h
 +++ b/dm/gfx/vk_android/vka_auto.h
-@@ -44,6 +44,7 @@ static inline int vka_auto_rules(const vka_auto_in *in, vka_auto_rule *o, int ma
+@@ -46,6 +46,7 @@ static inline int vka_auto_rules(const vka_auto_in *in, vka_auto_rule *o, int ma
      VKA_AUTO_ADD(t, "DM_VK_SHUFFLE_LDS", 1, NULL);                                                           // vka_shader.c shuffle_plan
      VKA_AUTO_ADD(t, "DM_VK_QUAD_SHFL", 1, NULL);                                                             // vka_shader.c quad shuffles (PEANUTS)
      VKA_AUTO_ADD(t || x, "DM_VK_CS_WARM", 1, NULL);                                                          // vka_pso.c cw_start (PEANUTS; NOVA: Xclipse too)
@@ -37,7 +37,7 @@ index 65c8dc70..385bd92a 100644
      VKA_AUTO_ADD(q && in->prof_one_lane, "DM_VK_ONE_LANE", 1, "the profile's subgroup_one_lane");            // vka_shader.c one_lane_env
      VKA_AUTO_ADD(q, "DM_VK_GS_FILL", 1, NULL);                                                               // vka_shader.c gs_fill
 diff --git a/dm/gfx/vk_android/vka_shader.c b/dm/gfx/vk_android/vka_shader.c
-index 7f785414..8647dc56 100644
+index 3fbe7323..8d162294 100644
 --- a/dm/gfx/vk_android/vka_shader.c
 +++ b/dm/gfx/vk_android/vka_shader.c
 @@ -40,8 +40,14 @@ static void sg_plan(unsigned sg) {
@@ -58,11 +58,11 @@ index 7f785414..8647dc56 100644
      // subgroups there drew them right, with every other stage pinned). Eden leaves geometry out of Turnip's subgroup stages too. DM_VK_SUBGROUP_GS (restart): 0 = the geometry
      // stage runs one-lane subgroups, 1 = as the device reports; default 0 on VK_DRIVER_ID_MESA_TURNIP, 1 on other drivers
 diff --git a/dm/host/tests/t_android_auto.c b/dm/host/tests/t_android_auto.c
-index 88219bf5..362b66c8 100644
+index 476db58b..e8228c9d 100644
 --- a/dm/host/tests/t_android_auto.c
 +++ b/dm/host/tests/t_android_auto.c
-@@ -55,11 +55,12 @@ int main(void) {
-     CHECK(!val(r, n, "DM_VK_VIN_DYN"), "old Qualcomm without the extension: nothing to turn off");
+@@ -72,11 +72,12 @@ int main(void) {
+     // PEANUTS end
  
      // Another driver (Mali, 9): nothing; the cap on the output is kept
 -    // NOVA: Xclipse. RADV: the compute warm-up and partial pushes; Samsung's own driver: the compute warm-up only (its push descriptors not read here)
@@ -74,7 +74,7 @@ index 88219bf5..362b66c8 100644
      n = vka_auto_rules(&(vka_auto_in){.driver_id = VKA_DRV_SAMSUNG, .mesh_ext = 1, .vin_dyn_ext = 1, .prof_one_lane = 1, .prof_prepass_cut = 1, .prof_oq_split = 1}, r, 16);
 -    CHECK(n == 1 && (v = val(r, n, "DM_VK_CS_WARM")) && !strcmp(v, "1"), "Samsung: the compute warm-up only");
 +    CHECK(n == 2 && (v = val(r, n, "DM_VK_CS_WARM")) && !strcmp(v, "1") && (v = val(r, n, "DM_VK_SUBGROUP_SMALL")) && !strcmp(v, "1"), "Samsung: the compute warm-up and 32-lane subgroups only");
-     CHECK(vka_auto_rules(&(vka_auto_in){.driver_id = 9, .mesh_ext = 1, .vin_dyn_ext = 1, .prof_one_lane = 1, .prof_prepass_cut = 1, .prof_oq_split = 1}, r, 16) == 0, "other driver: no rule");
+     CHECK(vka_auto_rules(&(vka_auto_in){.driver_id = 9, .mesh_ext = 1, .vin_dyn_ext = 1, .prof_one_lane = 1, .prof_prepass_cut = 1, .prof_oq_split = 1, .prof_push_desc_off = 1}, r, 16) == 0, "other driver: no rule");   // PEANUTS: push_desc_qcom_old
      CHECK(vka_auto_rules(&(vka_auto_in){.driver_id = VKA_DRV_TURNIP}, r, 2) == 2, "at most max rules");
  
 diff --git a/dm/tools/tests/test_auto_defaults.py b/dm/tools/tests/test_auto_defaults.py
@@ -92,10 +92,10 @@ index 595b6284..e7007ee0 100644
      return out
  
 diff --git a/docs/advanced_settings.tsv b/docs/advanced_settings.tsv
-index f76a49d5..1f138f19 100644
+index 433f0b08..e850b200 100644
 --- a/docs/advanced_settings.tsv
 +++ b/docs/advanced_settings.tsv
-@@ -747,6 +747,7 @@ DM_VK_STORAGE_FIRST_USE	developer	Graphics			text			both
+@@ -794,6 +794,7 @@ DM_VK_STORAGE_FIRST_USE	developer	Graphics			text			both
  DM_VK_STRETCH	developer	Graphics			text			both						
  DM_VK_SUBGROUP_GS	developer	Graphics			text		0 (one-lane geometry subgroups) with Turnip, 1 with other drivers	both						
  DM_VK_SUBGROUP_PIN	developer	Performance			text			both						
@@ -104,10 +104,10 @@ index f76a49d5..1f138f19 100644
  DM_VK_SYNCLOG	developer	Diagnostics			text			both						
  DM_VK_TABLE_POOL	developer	Memory			text			both						
 diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
-index 0766db58..759f4cd3 100644
+index 3fa4e102..6867e871 100644
 --- a/docs/env_switches.tsv
 +++ b/docs/env_switches.tsv
-@@ -745,6 +745,7 @@ DM_VK_STORAGE_FIRST_USE	switch	`=0` (Android): an uncompressed texture whose fir
+@@ -792,6 +792,7 @@ DM_VK_STORAGE_FIRST_USE	switch	`=0` (Android): an uncompressed texture whose fir
  DM_VK_STRETCH	player	`1` (Android, live, off) the game's picture is stretched over the whole window instead of fitted with its aspect ratio kept (`vka_present_fit.h`); Game settings › Display › Stretch to screen and the in-game panel's Picture › Fit / Stretch set it, per game; the panel's change reaches the running game through `DM_CTL` and the launcher maps touches to the same rectangle
  DM_VK_SUBGROUP_GS	switch	`0` / `1` (Android, restart) `0`: the geometry stage runs one-lane subgroups; `1`: as the device reports; default 0 on Turnip (which computes subgroup operations wrong there), 1 on other drivers
  DM_VK_SUBGROUP_PIN	switch	`=<stage mask>` (Android, restart, default 1 = every stage that can) the stages (`VkShaderStageFlags`) whose subgroup size is pinned to the shader library's; `0` none

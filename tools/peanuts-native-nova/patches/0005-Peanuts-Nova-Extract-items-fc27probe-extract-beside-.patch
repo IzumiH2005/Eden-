@@ -1,7 +1,7 @@
-From 90be5c84b088bf80e86670c50abe07624d94141e Mon Sep 17 00:00:00 2001
+From aecb10a8e9d46c275b93afb123438d5870a95c8e Mon Sep 17 00:00:00 2001
 From: nova <nova@localhost>
 Date: Sat, 28 Nov 2026 11:07:02 +0000
-Subject: [PATCH 5/8] Peanuts Nova: Extract items (fc27probe extract) beside
+Subject: [PATCH 05/10] Peanuts Nova: Extract items (fc27probe extract) beside
  the modding analysis
 
 ---
@@ -11,10 +11,10 @@ Subject: [PATCH 5/8] Peanuts Nova: Extract items (fc27probe extract) beside
  3 files changed, 133 insertions(+), 23 deletions(-)
 
 diff --git a/android/app/src/main/java/dev/nxnative/android/MainActivity.java b/android/app/src/main/java/dev/nxnative/android/MainActivity.java
-index aa8df170..6a406e29 100644
+index 97830724..6bc0d225 100644
 --- a/android/app/src/main/java/dev/nxnative/android/MainActivity.java
 +++ b/android/app/src/main/java/dev/nxnative/android/MainActivity.java
-@@ -1585,9 +1585,47 @@ public final class MainActivity extends Activity {
+@@ -1598,9 +1598,47 @@ public final class MainActivity extends Activity {
                      if (!started) android.widget.Toast.makeText(a, "Une analyse est déjà en cours : voici son avancement", android.widget.Toast.LENGTH_LONG).show();
                      novaProgress(a);
                  })
@@ -62,7 +62,7 @@ index aa8df170..6a406e29 100644
      /** NOVA: the analysis's progress in the app (ModAnalysisService's status file, read every second while the window is open) */
      public static void novaProgress(android.app.Activity a) {
          int pad = (int) (20 * a.getResources().getDisplayMetrics().density);
-@@ -1597,7 +1635,7 @@ public final class MainActivity extends Activity {
+@@ -1610,7 +1648,7 @@ public final class MainActivity extends Activity {
          bar.setIndeterminate(true); bar.setMax(1000);
          TextView sub = new TextView(a); sub.setTextSize(12); sub.setAlpha(0.7f);
          box.addView(text); box.addView(bar); box.addView(sub);

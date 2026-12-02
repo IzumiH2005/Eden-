@@ -1,8 +1,8 @@
-From 77c7d4db6e5cef9bfece92c18200776d564bf4dd Mon Sep 17 00:00:00 2001
-From: nova <nova@localhost>
+From 69ce4f8f2960347d3fe68240008aa6c38e5169ec Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
 Date: Mon, 30 Nov 2026 05:14:43 +0000
-Subject: [PATCH] Peanuts Nova: positions with the guest's rounding, on every
- driver
+Subject: [PATCH 09/10] Peanuts Nova: positions with the guest's rounding, on
+ every driver
 
 The translation is relaxed, so a host compiler may fuse a multiply and an
 add into an FMA in one pipeline and not in another: the same geometry drawn
@@ -21,10 +21,10 @@ DM_VK_PRECISE: 1 default, 2 every float operation of every stage, 0 off.
  6 files changed, 243 insertions(+)
 
 diff --git a/dm/gfx/vk_android/vka_shader.c b/dm/gfx/vk_android/vka_shader.c
-index 8647dc56..79aab78a 100644
+index 8d162294..d30eaad6 100644
 --- a/dm/gfx/vk_android/vka_shader.c
 +++ b/dm/gfx/vk_android/vka_shader.c
-@@ -406,6 +406,22 @@ static void quad_shfl(uint64_t key, int stage, uint32_t **w, size_t *nb) {
+@@ -435,6 +435,22 @@ static void quad_shfl(uint64_t key, int stage, uint32_t **w, size_t *nb) {
      free(*w); *w = o; *nb = on * 4;
  }
  // PEANUTS end
@@ -47,7 +47,7 @@ index 8647dc56..79aab78a 100644
  // The library's words for a module, made ready for this device: subgroups of one lane where the stage has none (single_lane), a geometry shader's empty runs filled (gs_fill)
  static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_t *nb) {
      if (e->stage == DMSH_VK_STAGE_FS) {   // PEANUTS(upstream-candidate): apply depth precision to existing packs and every derived pixel module.
-@@ -413,6 +429,7 @@ static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_
+@@ -442,6 +458,7 @@ static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_
          uint32_t *precise = vka_spv_precise_depth(*w, *nb / sizeof **w, &count);
          if (precise) { free(*w); *w = precise; *nb = count * sizeof **w; }
      }
@@ -56,10 +56,10 @@ index 8647dc56..79aab78a 100644
      if (e->flags & DMSH_VK_F_SUBGROUP) quad_shfl(key, e->stage, w, nb);   // PEANUTS: quad shuffles keep their helper lanes
      gs_fill(key, e->stage, w, nb);
 diff --git a/dm/gfx/vk_android/vka_spvpatch.c b/dm/gfx/vk_android/vka_spvpatch.c
-index 3e812e4b..31af9a1e 100644
+index a2717498..c46ded6f 100644
 --- a/dm/gfx/vk_android/vka_spvpatch.c
 +++ b/dm/gfx/vk_android/vka_spvpatch.c
-@@ -1803,3 +1803,120 @@ done:
+@@ -2045,3 +2045,120 @@ done:
  }
  #undef QX_OP
  // PEANUTS end
@@ -181,10 +181,10 @@ index 3e812e4b..31af9a1e 100644
 +}
 +// PEANUTS end
 diff --git a/dm/gfx/vk_android/vka_spvpatch.h b/dm/gfx/vk_android/vka_spvpatch.h
-index 0fb9a50e..7c227657 100644
+index f175a21f..7efe5674 100644
 --- a/dm/gfx/vk_android/vka_spvpatch.h
 +++ b/dm/gfx/vk_android/vka_spvpatch.h
-@@ -63,3 +63,9 @@ uint32_t *vka_spv_precise_depth(const uint32_t *words, size_t count, size_t *out
+@@ -68,3 +68,9 @@ uint32_t *vka_spv_precise_depth(const uint32_t *words, size_t count, size_t *out
  // the calls replaced); NULL with err empty when there is none, NULL with the reason in err when it cannot be rewritten
  uint32_t *vka_spv_quad_shfl(const uint32_t *w, size_t nw, size_t *out_nw, int *sites, char *err, size_t errn);
  // PEANUTS end
@@ -195,7 +195,7 @@ index 0fb9a50e..7c227657 100644
 +uint32_t *vka_spv_precise_pos(const uint32_t *words, size_t count, int all, size_t *out_count);
 +// PEANUTS end
 diff --git a/dm/host/tests/t_android_spvpatch.c b/dm/host/tests/t_android_spvpatch.c
-index 5de0be37..132ea1af 100644
+index 483cba3b..a530f0d1 100644
 --- a/dm/host/tests/t_android_spvpatch.c
 +++ b/dm/host/tests/t_android_spvpatch.c
 @@ -56,6 +56,84 @@ static const uint32_t GS_CULL_STREAM[223] = {
@@ -283,7 +283,7 @@ index 5de0be37..132ea1af 100644
  static int validate(const uint32_t *w, size_t n, const char *tag) {
      char path[256]; snprintf(path, sizeof path, "/tmp/t_spvpatch_%d.spv", (int)getpid());
      FILE *f = fopen(path, "wb"); if (!f) return 0; fwrite(w, 4, n, f); fclose(f);
-@@ -301,6 +379,29 @@ int main(void) {
+@@ -341,6 +419,29 @@ int main(void) {
              free(patched);
          }
      }
@@ -314,10 +314,10 @@ index 5de0be37..132ea1af 100644
      CHECK(o, "selftest vertex shader not rewritten: %s", err);
      if (o) {
 diff --git a/docs/advanced_settings.tsv b/docs/advanced_settings.tsv
-index 1f138f19..2cb9cb88 100644
+index e850b200..377c96f6 100644
 --- a/docs/advanced_settings.tsv
 +++ b/docs/advanced_settings.tsv
-@@ -661,6 +661,7 @@ DM_VK_POOL_EAGER	developer	Memory			text			both
+@@ -700,6 +700,7 @@ DM_VK_POOL_EAGER	developer	Memory			text			both
  DM_VK_POOL_FB	developer	Memory			text			both						
  DM_VK_POOL_FB_EARLY	developer	Diagnostics			text			both						
  DM_VK_POOL_SLOT_BIND	developer	Diagnostics			text			both						
@@ -326,10 +326,10 @@ index 1f138f19..2cb9cb88 100644
  DM_VK_PRESENT_DEADLINE	developer	Performance			text			both						
  DM_VK_PRESENT_GATE_WAIT	developer	Performance			text		30 ms with Turnip, 0 (off) with other drivers	both						
 diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
-index 759f4cd3..0e633e6e 100644
+index 6867e871..73d8d747 100644
 --- a/docs/env_switches.tsv
 +++ b/docs/env_switches.tsv
-@@ -659,6 +659,7 @@ DM_VK_POOL_EAGER	switch	`1` (Android, live, default 0) before taking the texture
+@@ -698,6 +698,7 @@ DM_VK_POOL_EAGER	switch	`1` (Android, live, default 0) before taking the texture
  DM_VK_POOL_FB	switch	`0` (Android, restart, default 1) the GPU no longer reports the texture IDs shaders read through the texture pool: every module made gets code that sets a bit per ID it reads there (`vka_spvpatch.c vka_spv_pool_fb`, a bitmap at set 2 binding 0), read back after each submission (`vka_tex.c` "Texture pool reads"), so a texture read only through the pool is made when first read and kept while read; with `0` such a texture reads zeros, as in 0.2.2-0.2.7 ([rendering.md](reference/rendering.md#textures-read-only-through-the-pool-were-never-made-android))
  DM_VK_POOL_FB_EARLY	diagnostic	`0` (Android, read when a module is made, default 1) no pixel module that reports its pool reads gets EarlyFragmentTests; its depth and stencil tests then run after shading (its stores would otherwise run for fragments the test kills), slower where the test culls much
  DM_VK_POOL_SLOT_BIND	diagnostic	`1` (Android, live, off) a direct texture or image binding writes its own view (its shape and class) into the pool table's slot, as before 2026-11-10; by default a slot holds the texture's own view and is written only when that changes (`vka_tex.c` "What each slot of the pool tables holds"): an A/B for Mario Kart World's lost device with GPU waits on

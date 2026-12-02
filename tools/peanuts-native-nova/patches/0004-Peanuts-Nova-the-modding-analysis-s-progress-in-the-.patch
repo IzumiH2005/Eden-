@@ -1,7 +1,8 @@
-From 74a444054e5e3f6af5e26e81e7a83532486c35b9 Mon Sep 17 00:00:00 2001
+From 31da75c3e30071ab85a8340ca4648dcc34c566f9 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 28 Nov 2026 10:32:32 +0000
-Subject: [PATCH 4/8] Peanuts Nova: the modding analysis's progress in the app
+Subject: [PATCH 04/10] Peanuts Nova: the modding analysis's progress in the
+ app
 
 ModAnalysisService writes its state to files/mod-analysis-status.txt (the
 app's processes share it): starting, running with bundles read / total,
@@ -16,10 +17,10 @@ second tap while one runs shows its progress instead of starting another.
  2 files changed, 78 insertions(+), 7 deletions(-)
 
 diff --git a/android/app/src/main/java/dev/nxnative/android/MainActivity.java b/android/app/src/main/java/dev/nxnative/android/MainActivity.java
-index 5bf1ded1..aa8df170 100644
+index 153c293c..97830724 100644
 --- a/android/app/src/main/java/dev/nxnative/android/MainActivity.java
 +++ b/android/app/src/main/java/dev/nxnative/android/MainActivity.java
-@@ -943,7 +943,11 @@ public final class MainActivity extends Activity {
+@@ -947,7 +947,11 @@ public final class MainActivity extends Activity {
          LinearLayout pack = Ui.add(content, Ui.listCard(this), 6);
          // NOVA: no Prepare again / Build again (packs come from Peanuts Native: Import pack…); in their place the modding analysis of the game's .nup
          if (g.gameDir.toLowerCase(java.util.Locale.ROOT).endsWith(".nup"))
@@ -32,7 +33,7 @@ index 5bf1ded1..aa8df170 100644
                      .value("Lit les archives du jeu sur tous les cœurs · zip dans Download/PeanutsNova-modding").chevron(this).view);
          if (Ondevice.shows(g))   // its card is the progress card: the job's own Manage (Forget, the deletes)
              pack.addView(new Ui.Setting(this, "⏳", "Preparing", v -> { page(false); Ondevice.manageJob(this); }).value("Forget the job or delete its files").chevron(this).view);
-@@ -1565,17 +1569,60 @@ public final class MainActivity extends Activity {
+@@ -1578,17 +1582,60 @@ public final class MainActivity extends Activity {
      void novaAnalyse(File nup, String titleId, String name) { novaAnalyse(this, nup, titleId, name); }
  
      public static void novaAnalyse(android.app.Activity a, File nup, String titleId, String name) {

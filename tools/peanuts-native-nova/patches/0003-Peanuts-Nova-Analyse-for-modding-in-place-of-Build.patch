@@ -1,7 +1,7 @@
-From bbbc2053d4b51e5a67648f0f80ad32370f2068b6 Mon Sep 17 00:00:00 2001
+From 427fc641f52c9a39d22bd27f7051c071770470ac Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 28 Nov 2026 10:21:48 +0000
-Subject: [PATCH 3/8] Peanuts Nova: Analyse for modding in place of Build
+Subject: [PATCH 03/10] Peanuts Nova: Analyse for modding in place of Build
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
@@ -14,20 +14,20 @@ and every bundle manifest, read with one thread per core, into one zip
 in Download/PeanutsNova-modding, with a progress notification. A game
 without its pack offers Import pack… (packs come from Peanuts Native).
 ---
- .../dev/nxnative/android/MainActivity.java    |  32 ++-
- .../main/java/dev/peanuts/ui/GameSheet.java   |   6 +-
+ .../dev/nxnative/android/MainActivity.java    |  31 ++-
+ .../main/java/dev/peanuts/ui/GameSheet.java   |  35 ++-
  android/app/src/ondevice/AndroidManifest.xml  |   1 +
  .../nxnative/android/ModAnalysisService.java  | 148 +++++++++++
  dm/tools/fc27probe.py                         | 235 ++++++++++++++++++
- 5 files changed, 411 insertions(+), 11 deletions(-)
+ 5 files changed, 430 insertions(+), 20 deletions(-)
  create mode 100644 android/app/src/ondevice/java/dev/nxnative/android/ModAnalysisService.java
  create mode 100644 dm/tools/fc27probe.py
 
 diff --git a/android/app/src/main/java/dev/nxnative/android/MainActivity.java b/android/app/src/main/java/dev/nxnative/android/MainActivity.java
-index c1f31a4a..5bf1ded1 100644
+index 328f31b9..153c293c 100644
 --- a/android/app/src/main/java/dev/nxnative/android/MainActivity.java
 +++ b/android/app/src/main/java/dev/nxnative/android/MainActivity.java
-@@ -857,9 +857,9 @@ public final class MainActivity extends Activity {
+@@ -861,9 +861,9 @@ public final class MainActivity extends Activity {
                      info.addView(n, wl);
                  }
                  if (problem != null && problem.prepare && !problem.playable && !problem.legacy) {   // the big button prepares (Ondevice asks first and says what it will make)
@@ -39,13 +39,12 @@ index c1f31a4a..5bf1ded1 100644
                      st.setOnClickListener(v -> play.performClick());   // the state chip does what the state needs
                      st.setContentDescription(play.label.getText() + ": " + st.getText());
                  }
-@@ -941,9 +941,10 @@ public final class MainActivity extends Activity {
+@@ -945,8 +945,10 @@ public final class MainActivity extends Activity {
          }, "nx-game-files").start();
          Ui.add(content, Ui.section(this, "Pack"), 16);
          LinearLayout pack = Ui.add(content, Ui.listCard(this), 6);
 -        if (Ondevice.isDump(new File(g.gameDir)) && noProfile == null)
 -            pack.addView(new Ui.Setting(this, "🔁", "Prepare again", v -> { page(false); Ondevice.prepare(this, new File(g.gameDir), true); }).value("Remakes what does not fit").chevron(this).view);
--        if (noProfile == null) pack.addView(new Ui.Setting(this, "🔨", "Build again", v -> { page(false); dev.peanuts.ui.GameSheet.open(this, g.titleId); }).value("Remakes what no longer fits · Import again").chevron(this).view);   // PEANUTS: the Build sheet (dev.peanuts.ui.GameSheet); Rebuild keeps the .nup, the sheet's Import again makes it anew
 +        // NOVA: no Prepare again / Build again (packs come from Peanuts Native: Import pack…); in their place the modding analysis of the game's .nup
 +        if (g.gameDir.toLowerCase(java.util.Locale.ROOT).endsWith(".nup"))
 +            pack.addView(new Ui.Setting(this, "🔬", "Analyser pour le modding", v -> novaAnalyse(new File(g.gameDir), g.titleId, g.name))
@@ -53,7 +52,7 @@ index c1f31a4a..5bf1ded1 100644
          if (Ondevice.shows(g))   // its card is the progress card: the job's own Manage (Forget, the deletes)
              pack.addView(new Ui.Setting(this, "⏳", "Preparing", v -> { page(false); Ondevice.manageJob(this); }).value("Forget the job or delete its files").chevron(this).view);
          pack.addView(new Ui.Setting(this, "📦", "Export pack…", v -> PackUi.exportPick(this, g)).value("One .zip, into a folder you pick").chevron(this).view);
-@@ -1524,8 +1525,7 @@ public final class MainActivity extends Activity {
+@@ -1534,8 +1536,7 @@ public final class MainActivity extends Activity {
                      .setMessage((dump ? Ondevice.shadersText(new File(g.packDir), g.titleId) : "Without them the game draws nothing.")
                              + "\n\n" + lp)
                      .setNeutralButton("Pick pack folder", (d, w) -> pickPack.run()).setNegativeButton("Cancel", null);
@@ -63,7 +62,7 @@ index c1f31a4a..5bf1ded1 100644
              b.show();
              return;
          }
-@@ -1558,8 +1558,22 @@ public final class MainActivity extends Activity {
+@@ -1570,8 +1571,22 @@ public final class MainActivity extends Activity {
          AlertDialog.Builder b = Ui.explain(this, "The pack cannot start this game", why + (dump ? "\n\nPrepare again rewrites the game's code from your dump (a few minutes; shaders are kept)." : ""),
                          (detail.isEmpty() ? "" : detail + "\n") + "Pack: " + g.packDir)
                  .setNegativeButton("Cancel", null).setNeutralButton("Pick pack folder", (d, w) -> pickPack.run());
@@ -89,22 +88,70 @@ index c1f31a4a..5bf1ded1 100644
  
      private void start(Game g) {
 diff --git a/android/app/src/main/java/dev/peanuts/ui/GameSheet.java b/android/app/src/main/java/dev/peanuts/ui/GameSheet.java
-index 2d0728df..ca0660f2 100644
+index 8db9141e..074b8bd8 100644
 --- a/android/app/src/main/java/dev/peanuts/ui/GameSheet.java
 +++ b/android/app/src/main/java/dev/peanuts/ui/GameSheet.java
-@@ -234,8 +234,10 @@ public final class GameSheet {
-         LinearLayout actions = PUi.row(a);
-         // while another game builds or waits, Build puts this one into the build queue (issue #348), and says so
-         boolean toQueue = !building && dev.peanuts.build.BuildPipeline.queueing();
--        PUi.Action build = PUi.action(a, R.drawable.ic_build, toQueue ? "Add to queue" : ready ? "Rebuild" : unsupported ? "Build anyway" : "Build", PUi.Kind.PRIMARY, v -> startBuild());
--        build.setEnabled(!building && title.base != null && !missingSetup && title.home != null && !fileGone);
+@@ -196,6 +196,17 @@ public final class GameSheet {
+         Library lib = Library.now();
+         if (lib == null || lib.building(titleId)) return null;
+         Primary p = new Primary();
 +        // NOVA: no Build here (packs come from Peanuts Native: Import pack…); the modding analysis of the game's .nup takes its place
-+        PUi.Action build = PUi.action(a, R.drawable.ic_build, "Analyser pour le modding", PUi.Kind.PRIMARY,
-+                v -> dev.nxnative.android.MainActivity.novaAnalyse(a, title.base.file, title.titleId, title.name.isEmpty() ? title.titleId : title.name));
-+        build.setEnabled(nupBase && !fileGone);
-         actions.addView(build, PUi.weight());
-         if (needKeys) {
-             LinearLayout.LayoutParams lp = PUi.wrap();
++        if (true) {
++            p.label = "Analyser pour le modding";
++            if (title.base != null && title.base.isNup() && !fileGone()) {
++                File nup = title.base.file;
++                String name = title.name.isEmpty() ? titleId : title.name;
++                p.run = () -> dev.nxnative.android.MainActivity.novaAnalyse(a, nup, titleId, name);
++                p.line = "Lit les archives du jeu sur tous les cœurs · zip dans Download/PeanutsNova-modding";
++            } else { p.enabled = false; p.run = () -> {}; p.line = "Il faut le .nup du jeu (Import again… le fait depuis tes fichiers)"; }
++            return p;
++        }
+         boolean needKeys = !PeanutsPrefs.hasKeys(a), needFonts = !PeanutsPrefs.hasFonts(a);
+         if (needKeys) { p.label = "Add keys"; p.line = needFonts ? "Then the firmware, then Build" : "Needed once, before the first build"; p.run = () -> LibrarySettings.pickKeys(a); return p; }
+         if (needFonts) { p.label = "Choose firmware"; p.line = "Needed once, before the first build"; p.run = () -> LibrarySettings.pickFirmwareSource(a); return p; }
+@@ -631,21 +642,21 @@ public final class GameSheet {
+      */
+     private void rebuild() {
+         LinearLayout c = card();
+-        c.addView(PUi.text(a, "Rebuild", 16, R.color.bn_text, 700));
++        // NOVA: no Rebuild (packs come from Peanuts Native: Import pack…); the modding analysis of the game's .nup in its place
++        c.addView(PUi.text(a, "Modding", 16, R.color.bn_text, 700));
+         TextView built = PUi.small(a, "");
+         built.setVisibility(View.GONE);
+         PUi.add(c, built, 4);
+-        boolean direct = title.base != null && title.base.isDirect();
+-        PUi.add(c, PUi.small(a, "Makes again what no longer fits this app version, and updates the dual-screen companion. "
+-                + (direct ? "It reads your original NSP/XCI files directly, no .nup copy, and is quick when little changed."
+-                + (directChoiceOk() ? "" : " The update or DLC chosen here needs a .nup: Rebuild makes one from your files first and removes the direct folder.")
+-                : "It keeps the game's .nup and is quick when little changed.")), 4);
+-        Button b = PUi.button(a, BuildPipeline.queueing() ? "Add to queue" : "Rebuild", PUi.Kind.TONAL, Haptics.on(Haptics.Word.TICK, v -> startBuild()));
+-        b.setEnabled(blocked() == null && PeanutsPrefs.hasKeys(a) && PeanutsPrefs.hasFonts(a));
++        boolean nup = title.base != null && title.base.isNup() && !fileGone();
++        PUi.add(c, PUi.small(a, nup ? "Analyse, Extraire des éléments, Kit modding complet et Kit code : un zip dans Download/PeanutsNova-modding."
++                : "Il faut le .nup du jeu : Import again… le fait depuis tes fichiers."), 4);
++        String name = title.name.isEmpty() ? titleId : title.name;
++        Button b = PUi.button(a, "Analyser pour le modding", PUi.Kind.TONAL, Haptics.on(Haptics.Word.TICK, v -> dev.nxnative.android.MainActivity.novaAnalyse(a, title.base.file, titleId, name)));
++        b.setEnabled(nup);
+         PUi.add(c, b, 12, PUi.wrap());
+         PUi.add(box, c, gap());
+-        explain(c, () -> show(start("rebuild", "build", "Rebuild", "Makes again what no longer fits this app version, and updates the dual-screen companion. "
+-                + "Play keeps working with the build it has until the new one is done.", null), keys(new String[] {"A", "Rebuild"}, new String[] {"Y", "Play"}, new String[] {"B", "Back"})));
++        explain(c, () -> show(start("rebuild", "build", "Modding", "Lit les archives du jeu (.nup) et prépare les zips pour convertir les mods PC et faire le gestionnaire de mods.", null),
++                keys(new String[] {"A", "Analyser"}, new String[] {"Y", "Play"}, new String[] {"B", "Back"})));
+         if (title.packDir == null) return;
+         File pack = title.packDir;
+         String id = titleId;
+@@ -1125,8 +1136,8 @@ public final class GameSheet {
+         boolean any = unsupported && !building && probing == null || nupBase || PackImportUi.offered(title);
+         if (!any) return;
+         section("More ways");
+-        if (unsupported && !building && probing == null && title.status != LibraryScanner.Status.READY) quietWay("Build anyway", "The game may not start, may crash or may draw parts wrongly. Asks "
+-                + "first. Your game files and saves stay as they are.", v -> startBuild(), "build");
++        if (false && unsupported && !building && probing == null && title.status != LibraryScanner.Status.READY) quietWay("Build anyway", "The game may not start, may crash or may draw parts wrongly. Asks "
++                + "first. Your game files and saves stay as they are.", v -> startBuild(), "build");   // NOVA: no Build
+         if (nupBase) {
+             View again = quietWay("Import again…", "Makes the .nup again from your game files, with the update and DLC chosen above. Asks first, and says what it deletes and keeps.",
+                     v -> importAgain(a, Library.now(), title, companion, this::refresh), "pack-in");
 diff --git a/android/app/src/ondevice/AndroidManifest.xml b/android/app/src/ondevice/AndroidManifest.xml
 index f945ec55..4c888b3c 100644
 --- a/android/app/src/ondevice/AndroidManifest.xml

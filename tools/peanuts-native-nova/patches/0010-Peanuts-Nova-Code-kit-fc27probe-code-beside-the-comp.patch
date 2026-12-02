@@ -1,0 +1,295 @@
+From a5b09199005247e1a4bdb283651a584e9acad0b3 Mon Sep 17 00:00:00 2001
+From: nova <nova@localhost>
+Date: Wed, 2 Dec 2026 06:58:10 +0000
+Subject: [PATCH 10/10] Peanuts Nova: Code kit (fc27probe code) beside the
+ complete modding kit
+
+The exefs of the package that runs (main, sdk, subsdk*, rtld, main.npdm, as the game
+ships them), every .nro / .nrr / .nrs, the layout.toc and initfs files, the RomFS
+listing and info.txt (packages, versions, each NSO's build id and SHA-256): what a
+subsdk module hooking the game's file system is built from.
+---
+ .../dev/nxnative/android/MainActivity.java    | 22 +++++-
+ .../main/java/dev/peanuts/ui/GameSheet.java   |  2 +-
+ .../nxnative/android/ModAnalysisService.java  | 41 ++++++-----
+ dm/tools/fc27probe.py                         | 72 ++++++++++++++++++-
+ 4 files changed, 114 insertions(+), 23 deletions(-)
+
+diff --git a/android/app/src/main/java/dev/nxnative/android/MainActivity.java b/android/app/src/main/java/dev/nxnative/android/MainActivity.java
+index 48ed78dc..0d68442a 100644
+--- a/android/app/src/main/java/dev/nxnative/android/MainActivity.java
++++ b/android/app/src/main/java/dev/nxnative/android/MainActivity.java
+@@ -1599,8 +1599,8 @@ public final class MainActivity extends Activity {
+                     novaProgress(a);
+                 })
+                 .setNeutralButton("Plus…", (d, w) -> new AlertDialog.Builder(a).setTitle("Modding : autres outils")
+-                        .setItems(new CharSequence[] {"Kit modding complet", "Extraire des éléments…"}, (d2, i) -> {
+-                            if (i == 0) novaKit(a, nup, titleId, name); else novaExtract(a, nup, titleId, name);
++                        .setItems(new CharSequence[] {"Kit modding complet", "Kit code", "Extraire des éléments…"}, (d2, i) -> {
++                            if (i == 0) novaKit(a, nup, titleId, name); else if (i == 1) novaCode(a, nup, titleId, name); else novaExtract(a, nup, titleId, name);
+                         }).setNegativeButton("Annuler", null).show())
+                 .setNegativeButton("Annuler", null).show();
+     }
+@@ -1624,6 +1624,24 @@ public final class MainActivity extends Activity {
+                 .setNegativeButton("Annuler", null).show();
+     }
+ 
++    /** NOVA: "Kit code" (ModAnalysisService.startKit(…, true), fc27probe code): the game's code as it ships (exefs: main, sdk, subsdk*, main.npdm), the .nro / .nrs,
++     *  the layout.toc and initfs files and the exact versions, in one zip: what the FC mod manager (a subsdk module hooking the game's file system) is built from */
++    public static void novaCode(android.app.Activity a, File nup, String titleId, String name) {
++        new AlertDialog.Builder(a).setTitle("Kit code")
++                .setMessage("Copie hors de " + name + " son code tel que le jeu le livre (main, sdk, main.npdm de la version installée, pas la traduction de Peanuts), "
++                        + "les modules .nro / .nrs, les tables layout.toc, les fichiers initfs et les versions exactes. C'est la base du gestionnaire de mods FC.\n\n"
++                        + "Résultat : un zip de quelques centaines de Mo au plus dans Download/PeanutsNova-modding, à envoyer. À refaire après chaque mise à jour du jeu. "
++                        + "Durée : une à quelques minutes. Fichiers du jeu : pour ton usage, à ne pas partager.")
++                .setPositiveButton("Créer le kit code", (d, w) -> {
++                    if (android.os.Build.VERSION.SDK_INT >= 33 && a.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
++                        a.requestPermissions(new String[] {android.Manifest.permission.POST_NOTIFICATIONS}, 7301);
++                    boolean started = ModAnalysisService.startKit(a, nup, titleId, name, true);
++                    if (!started) android.widget.Toast.makeText(a, "Un travail est déjà en cours : voici son avancement", android.widget.Toast.LENGTH_LONG).show();
++                    novaProgress(a);
++                })
++                .setNegativeButton("Annuler", null).show();
++    }
++
+     /** NOVA: the default of Extract: the faces the converted PC face pack replaces (textures), one player's whole head (Bukayo Saka), and the small cas file the converted mod adds its data to */
+     static final String NOVA_EXTRACT_RX = "^Patch/NX/superbundlelayout/commentaryfull_eng_us/cas_01\\.cas$|bukayo_saka_246669/|/(ilkay_gundogan_186942|romelu_lukaku_192505|inigo_martinez_204525|joao_cancelo_210514|aymeric_laporte_212218|bruno_fernandes_212198|youri_tielemans_216393|james_maddison_220697|martin_odegaard_222665|frenkie_dejong_228702|lautaro_martinez_231478|marcus_rashford_231677|raphael_diasbelloli_233419|declan_rice_234378|achraf_hakimi_235212|morgan_gibbswhite_236015|noussair_mazraoui_236401|dominik_szoboszlai_236772|reece_james_238074|vinicius_junior_238794|alexis_macallister_239837|jules_kounde_241486|dani_olmocarvajal_244260|eric_garciamartret_245037|xavi_simons_245367|julian_alvarez_246191|mykhailo_mudryk_246340|bukayo_saka_246669|cherki_rayan_251570|pedri_gonzalez_251854|jude_bellingham_252371|jeremie_frimpong_253149|elliot_anderson_254243|noni_madueke_254796|christos_tzolis_256948|riccardo_calafiori_257711|ismael_saibari_259480|benjamin_sesko_260592|gavi_264240|cher_ndour_276682|lopez_marin_fermin_277179|lamine_yamal_277643|ayyoub_bouaddi_278901)/var_0/(face|hair)_\\d+_0_0_(color|normal|specmask|coeff)$";
+ 
+diff --git a/android/app/src/main/java/dev/peanuts/ui/GameSheet.java b/android/app/src/main/java/dev/peanuts/ui/GameSheet.java
+index 464dfa12..d34ac5b6 100644
+--- a/android/app/src/main/java/dev/peanuts/ui/GameSheet.java
++++ b/android/app/src/main/java/dev/peanuts/ui/GameSheet.java
+@@ -648,7 +648,7 @@ public final class GameSheet {
+         built.setVisibility(View.GONE);
+         PUi.add(c, built, 4);
+         boolean nup = title.base != null && title.base.isNup() && !fileGone();
+-        PUi.add(c, PUi.small(a, nup ? "Analyse, Extraire des éléments, Kit modding complet et Kit code : un zip dans Download/PeanutsNova-modding."
++        PUi.add(c, PUi.small(a, nup ? "Analyse, puis sous Plus… : Kit modding complet, Kit code, Extraire des éléments. Chacun fait un zip dans Download/PeanutsNova-modding."
+                 : "Il faut le .nup du jeu : Import again… le fait depuis tes fichiers."), 4);
+         String name = title.name.isEmpty() ? titleId : title.name;
+         Button b = PUi.button(a, "Analyser pour le modding", PUi.Kind.TONAL, Haptics.on(Haptics.Word.TICK, v -> dev.nxnative.android.MainActivity.novaAnalyse(a, title.base.file, titleId, name)));
+diff --git a/android/app/src/ondevice/java/dev/nxnative/android/ModAnalysisService.java b/android/app/src/ondevice/java/dev/nxnative/android/ModAnalysisService.java
+index ad332139..d018f3e5 100644
+--- a/android/app/src/ondevice/java/dev/nxnative/android/ModAnalysisService.java
++++ b/android/app/src/ondevice/java/dev/nxnative/android/ModAnalysisService.java
+@@ -29,7 +29,7 @@ import java.util.Locale;
+ public final class ModAnalysisService extends Service {
+     private static final String TAG = "nxmod", CHANNEL = "nova_mod_analysis";
+     private static final int NOTE = 7301;
+-    static final String EXTRA_NUP = "nup", EXTRA_TITLE = "title", EXTRA_NAME = "name", EXTRA_RX = "rx", EXTRA_KIT = "kit";
++    static final String EXTRA_NUP = "nup", EXTRA_TITLE = "title", EXTRA_NAME = "name", EXTRA_RX = "rx", EXTRA_KIT = "kit", EXTRA_CODE = "code";
+     private static volatile boolean running;
+ 
+     /** Starts the analysis of nup (a game's .nup file) for title ID titleId named name; false when one already runs */
+@@ -50,13 +50,16 @@ public final class ModAnalysisService extends Service {
+ 
+     /** "Kit modding complet": fc27probe kit (every ebx, the light res, every bundle manifest, the legacy files' chunks, the tables and the index, the small
+      *  RomFS files) into one zip in Download/PeanutsNova-modding/, so later PC mods need no new extraction; false when a job already runs */
+-    public static boolean startKit(Context c, File nup, String titleId, String name) {
++    public static boolean startKit(Context c, File nup, String titleId, String name) { return startKit(c, nup, titleId, name, false); }
++
++    /** code: "Kit code" (fc27probe code: the exefs NSOs as the game ships them, the .nro / .nrs, the layout.toc and initfs files, the versions), what a code mod is built from */
++    public static boolean startKit(Context c, File nup, String titleId, String name, boolean code) {
+         if (running) return false;
+         String[] st = checkedStatus(c);
+         if (st != null && (st[0].equals("running") || st[0].equals("starting"))) return false;
+-        writeStatus(c, "starting", 0, 0, "Démarrage du kit de modding…");
++        writeStatus(c, "starting", 0, 0, code ? "Démarrage du kit code…" : "Démarrage du kit de modding…");
+         c.startForegroundService(new Intent(c, ModAnalysisService.class).putExtra(EXTRA_NUP, nup.getPath()).putExtra(EXTRA_TITLE, titleId)
+-                .putExtra(EXTRA_NAME, name).putExtra(EXTRA_KIT, true));
++                .putExtra(EXTRA_NAME, name).putExtra(EXTRA_KIT, true).putExtra(EXTRA_CODE, code));
+         return true;
+     }
+ 
+@@ -112,7 +115,7 @@ public final class ModAnalysisService extends Service {
+         String logName = "", red = null;
+         try {
+             File work = new File(c.getCacheDir(), "mod-analysis"), last = null;
+-            for (String n : new String[] {"kit.log", "extract.log", "analysis.log"}) {
++            for (String n : new String[] {"kit.log", "code.log", "extract.log", "analysis.log"}) {
+                 File f = new File(work, n);
+                 if (f.isFile() && (last == null || f.lastModified() > last.lastModified())) last = f;
+             }
+@@ -166,10 +169,10 @@ public final class ModAnalysisService extends Service {
+         running = true;
+         File nup = new File(intent.getStringExtra(EXTRA_NUP));
+         String title = intent.getStringExtra(EXTRA_TITLE), name = intent.getStringExtra(EXTRA_NAME), rx = intent.getStringExtra(EXTRA_RX);
+-        boolean kit = intent.getBooleanExtra(EXTRA_KIT, false);
++        boolean kit = intent.getBooleanExtra(EXTRA_KIT, false), code = intent.getBooleanExtra(EXTRA_CODE, false);
+         try { startForeground(NOTE, note(name, "Starting", -1), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC); }
+         catch (RuntimeException e) { Log.w(TAG, "startForeground refused: " + e); }
+-        new Thread(() -> { if (kit) kit(nup, title, name); else if (rx == null) run(nup, title, name); else extract(nup, title, name, rx); }, "nova-mod-analysis").start();
++        new Thread(() -> { if (kit) kit(nup, title, name, code); else if (rx == null) run(nup, title, name); else extract(nup, title, name, rx); }, "nova-mod-analysis").start();
+         return START_NOT_STICKY;
+     }
+ 
+@@ -262,32 +265,33 @@ public final class ModAnalysisService extends Service {
+     }
+ 
+     /** fc27probe kit in the analysis's folder (its index and tables reused, made first when missing); kit.zip moved to Download */
+-    private void kit(File nup, String title, String name) {
+-        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
+-        File work = new File(getCacheDir(), "mod-analysis"), log = new File(work, "kit.log"), zip = new File(work, "kit.zip");
++    private void kit(File nup, String title, String name, boolean code) {
++        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date()), what = code ? "code" : "kit";
++        File work = new File(getCacheDir(), "mod-analysis"), log = new File(work, what + ".log"), zip = new File(work, what + ".zip");
+         boolean ok = false; String msg;
+         try {
+             if (!work.isDirectory() && !work.mkdirs()) throw new IOException("cannot make " + work);
+             zip.delete(); log.delete(); new File(work, "items.zip").delete();
+             if (!log.createNewFile()) throw new IOException("cannot make " + log);
+             PackNative.context(this);
+-            writeStatus(this, "running", 0, 0, new File(work, "index.tsv.gz").isFile() ? "Kit : tri des éléments et des fichiers legacy…"
++            writeStatus(this, "running", 0, 0, code ? "Kit code : copie du code du jeu…" : new File(work, "index.tsv.gz").isFile() ? "Kit : tri des éléments et des fichiers legacy…"
+                     : "Pas encore d'index : lecture des archives du jeu d'abord…");
+             final boolean[] done = {false};
+             Thread watch = new Thread(() -> watch(log, name, done), "nova-mod-analysis-progress");
+             watch.start();
+-            int code = PackNative.packRun("dm/tools/fc27probe.py", new String[] {"kit", nup.getPath(), work.getPath()}, log.getPath());
++            int rc = PackNative.packRun("dm/tools/fc27probe.py", new String[] {what, nup.getPath(), work.getPath()}, log.getPath());
+             done[0] = true; watch.interrupt();   // NOVA: the watcher stops before the last status: a late "running" over "failed" froze the dialog
+             try { watch.join(5000); } catch (InterruptedException ignored) { /* the status below is written all the same */ }
+-            if (code != 0 || !zip.isFile()) throw new IOException("the kit stopped (code " + code + "): " + tail(log));
++            if (rc != 0 || !zip.isFile()) throw new IOException("the kit stopped (code " + rc + "): " + tail(log));
+             File dir = outDir();
+             if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot make " + dir);
+             writeStatus(this, "running", 1, 1, "Kit : copie dans Download…");
+-            File to = new File(dir, title + "-kit-" + stamp + ".zip");
++            File to = new File(dir, title + "-" + what + "-" + stamp + ".zip");
+             Files.move(zip.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING);
+-            Files.copy(log.toPath(), new File(dir, title + "-kit-" + stamp + ".log").toPath(), StandardCopyOption.REPLACE_EXISTING);
++            Files.copy(log.toPath(), new File(dir, title + "-" + what + "-" + stamp + ".log").toPath(), StandardCopyOption.REPLACE_EXISTING);
+             ok = true;
+-            msg = "Terminé : Download/PeanutsNova-modding/" + to.getName() + " (" + Math.max(1, to.length() >> 20) + " Mo). Envoie ce fichier une fois : il sert pour tous les mods à venir.";
++            msg = "Terminé : Download/PeanutsNova-modding/" + to.getName() + " (" + Math.max(1, to.length() >> 20) + " Mo). "
++                    + (code ? "Envoie ce fichier : le gestionnaire de mods FC se construit à partir de lui." : "Envoie ce fichier une fois : il sert pour tous les mods à venir.");
+             writeStatus(this, "done", 1, 1, msg);
+         } catch (IOException | RuntimeException | LinkageError e) {
+             Log.e(TAG, "kit failed", e);
+@@ -296,12 +300,12 @@ public final class ModAnalysisService extends Service {
+             writeStatus(this, "failed", 0, 0, msg);
+             try {
+                 File dir = outDir(); dir.mkdirs();
+-                if (log.isFile()) Files.copy(log.toPath(), new File(dir, title + "-kit-" + stamp + "-failed.log").toPath(), StandardCopyOption.REPLACE_EXISTING);
++                if (log.isFile()) Files.copy(log.toPath(), new File(dir, title + "-" + what + "-" + stamp + "-failed.log").toPath(), StandardCopyOption.REPLACE_EXISTING);
+             } catch (IOException | RuntimeException ignored) { /* the notification says it */ }
+         }
+         stopForeground(STOP_FOREGROUND_DETACH);
+         nm.notify(NOTE + 1, new Notification.Builder(this, CHANNEL).setSmallIcon(ok ? android.R.drawable.stat_sys_download_done : android.R.drawable.stat_notify_error)
+-                .setContentTitle((ok ? "Modding kit: " : "Modding kit failed: ") + name).setContentText(msg)
++                .setContentTitle((code ? (ok ? "Code kit: " : "Code kit failed: ") : ok ? "Modding kit: " : "Modding kit failed: ") + name).setContentText(msg)
+                 .setStyle(new Notification.BigTextStyle().bigText(msg)).setAutoCancel(true).build());
+         running = false;
+         stopSelf();
+@@ -324,6 +328,7 @@ public final class ModAnalysisService extends Service {
+                         String stage = p.length > 3 ? p[3] : "";
+                         String what = stage.equals("extract") ? "Extraction : " + d + " / " + t + " éléments"
+                                 : stage.equals("kit") ? "Kit : " + d + " / " + t + " éléments"
++                                : stage.equals("code") ? "Kit code : " + d + " / " + t + " fichiers"
+                                 : stage.equals("legacy") ? "Kit : fichiers legacy " + d + " / " + t : "Lecture des archives du jeu : " + d + " / " + t + " bundles";
+                         if (done[0] || Thread.currentThread().isInterrupted()) return;
+                         nm.notify(NOTE, note(name, what, (int) (100 * d / t)));
+diff --git a/dm/tools/fc27probe.py b/dm/tools/fc27probe.py
+index 6191f29c..525ca203 100644
+--- a/dm/tools/fc27probe.py
++++ b/dm/tools/fc27probe.py
+@@ -18,6 +18,10 @@ small parts modding work needs, so nothing of the 31.8 GB game has to leave the
+       spans.bin with spans.tsv.gz (the stored bytes of every ebx, every res but meshes and other heavy types, every bundle's manifest, and the
+       legacy files: the chunks the ChunkFileCollector ebx name, found by decoding them with ooz), legacy.tsv, legacy/ (the decoded collectors and
+       their manifests), every small RomFS file but the .cas and .toc (files/<path>), README.txt
++  python fc27probe.py code <game.nup | dump folder> <out folder>
++      code.zip, what a code mod (an exlaunch-style subsdk module hooking the game) is built from: the exefs of the package that runs (main, sdk,
++      subsdk*, rtld, main.npdm: the original NSOs, as the cartridge or update has them, not Peanuts's translation), every .nro / .nrr / .nrs of the
++      RomFS, the layout.toc files, the initfs files, listing.tsv and info.txt (packages, versions, each NSO's build id and SHA-256)
+ 
+ The .nup is read with Peanuts Native's own reader (nup.py, beside this file, GPL-3.0-or-later), which needs a zstd module: Python 3.14's
+ compression.zstd, else `pip install backports.zstd`. Frostbite formats after Peanuts Native's dm/gfx/tools/frostbite.py. The kit decodes Oodle blocks with ooz
+@@ -39,6 +43,7 @@ class Source:
+             self.root = next((c for c in reversed(cands) if os.path.isdir(c)), None)
+             if not self.root: sys.exit(f"{path}: no romfs folder")
+             self.nup = None; self.desc = f"folder {self.root}"
++            ex = os.path.join(os.path.dirname(self.root), "exefs"); self.exefs_dir = ex if os.path.isdir(ex) else None
+         else:
+             sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+             import nup
+@@ -494,12 +499,75 @@ Not in the kit: bundle chunks (texture and mesh data), res types {' '.join(sorte
+     print(f"done: {total} spans, {pos >> 20} MiB, {time.time() - t0:.0f} s -> {zp}", flush=True)
+ 
+ 
++def cmd_code(src, out):
++    """The game's code as it ships (the exefs NSOs and npdm) with the RomFS files a code mod's hooks need to name, for building a subsdk module"""
++    import hashlib, time, shutil
++    os.makedirs(out, exist_ok=True); zp = os.path.join(out, "code.zip"); t0 = time.time()
++    exe = []   # (name, opener)
++    if src.nup is None:
++        if src.exefs_dir:
++            for f in sorted(os.listdir(src.exefs_dir)):
++                fp = os.path.join(src.exefs_dir, f)
++                if os.path.isfile(fp): exe.append((f, lambda fp=fp: open(fp, "rb")))
++    elif src.exefs is not None:
++        for rel, _, fs in src.nup.walk(src.exefs):
++            for f in fs:
++                n = f"{rel}/{f}" if rel else f
++                exe.append((n, lambda n=n: src.nup.open(src.nup.find(n, src.exefs))))
++    if not exe: print("warning: this package has no exefs (an update without code?): only the RomFS part", flush=True)
++    files = src.files()
++    want = [(r, z) for r, z, _ in files if re.search(r"\.(nro|nrr|nrs)$", r, re.I) or r.endswith("layout.toc") or re.search(r"(^|/)initfs[^/]*$", r)]
++    total = len(exe) + len(want); n = 0; info = []
++    info.append(f"source\t{src.desc}")
++    if src.nup is not None:
++        for p in src.nup.packages: info.append(f"package\t{p!r}\tselector={p.selector}\texefs={'yes' if p.exefs != 0xFFFFFFFF else 'no'}")
++        pk = src.nup.default(); info.append(f"running\t{pk!r}\tversion={pk.version}\t(0x{pk.version:x}, display {pk.version >> 26}.{(pk.version >> 20) & 63}.{(pk.version >> 16) & 15})")
++    print(f"progress 0 {total} code", flush=True)
++    with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as z:
++        for name, op in exe:
++            h = hashlib.sha256(); size = 0; head = b""
++            zi = zipfile.ZipInfo(f"exefs/{name}", time.localtime()[:6]); zi.compress_type = zipfile.ZIP_DEFLATED
++            with op() as f, z.open(zi, "w", force_zip64=True) as o:
++                while True:
++                    b = f.read(4 << 20)
++                    if not b: break
++                    if size < 0x100: head += b[:0x100 - size]
++                    h.update(b); o.write(b); size += len(b)
++            line = f"exefs\t{name}\t{size}\tsha256={h.hexdigest()}"
++            if head[:4] == b"NSO0": line += f"\tbuild_id={head[0x40:0x60].hex()}\tflags={struct.unpack_from('<I', head, 0xC)[0]:#x}"
++            elif head[:4] == b"META": line += "\tnpdm"
++            info.append(line); n += 1; print(f"progress {n} {total} code", flush=True)
++        for rel, size in want:
++            h = hashlib.sha256()
++            zi = zipfile.ZipInfo(f"romfs/{rel}", time.localtime()[:6]); zi.compress_type = zipfile.ZIP_DEFLATED
++            with src.open(rel) as f, z.open(zi, "w", force_zip64=True) as o:
++                while True:
++                    b = f.read(4 << 20)
++                    if not b: break
++                    h.update(b); o.write(b)
++            info.append(f"romfs\t{rel}\t{size}\tsha256={h.hexdigest()}"); n += 1; print(f"progress {n} {total} code", flush=True)
++        z.writestr("listing.tsv", "path\tsize\tstored\n" + "".join(f"{r}\t{s_}\t{k}\n" for r, s_, k in files))
++        z.writestr("info.txt", "\n".join(info) + "\n")
++        z.writestr("README.txt", f"""Kit code Peanuts Nova ({src.desc})
++fc27probe code, {time.strftime('%Y-%m-%d %H:%M')}
++
++exefs/       the code of the package that runs, as the game ships it (NSO files: main, sdk, subsdk*, rtld; main.npdm)
++romfs/       every .nro / .nrr / .nrs, every layout.toc, the initfs files
++listing.tsv  every RomFS file, its size and how the .nup stores it
++info.txt     packages and versions, each file's size and SHA-256, each NSO's build id
++Game files: for your own modding only, not to be shared.
++""")
++    print(f"progress {total} {total} code", flush=True)
++    print(f"done: {len(exe)} exefs files, {len(want)} RomFS files, {os.path.getsize(zp) >> 20} MiB, {time.time() - t0:.0f} s -> {zp}", flush=True)
++
++
+ def main():
+-    if len(sys.argv) < 4 or sys.argv[1] not in ("tables", "index", "all", "extract", "kit") or (sys.argv[1] == "extract" and len(sys.argv) < 5):
++    if len(sys.argv) < 4 or sys.argv[1] not in ("tables", "index", "all", "extract", "kit", "code") or (sys.argv[1] == "extract" and len(sys.argv) < 5):
+         sys.exit(__doc__)
+     src = Source(sys.argv[2]); print(src.desc, flush=True)
+     {"tables": lambda: cmd_tables(src, sys.argv[3]), "index": lambda: cmd_index(src, sys.argv[3]), "all": lambda: cmd_all(src, sys.argv[3]),
+-     "extract": lambda: cmd_extract(src, sys.argv[3], sys.argv[4]), "kit": lambda: cmd_kit(src, sys.argv[3])}[sys.argv[1]]()
++     "extract": lambda: cmd_extract(src, sys.argv[3], sys.argv[4]), "kit": lambda: cmd_kit(src, sys.argv[3]),
++     "code": lambda: cmd_code(src, sys.argv[3])}[sys.argv[1]]()
+ 
+ 
+ if __name__ == "__main__":
+-- 
+2.43.0
+

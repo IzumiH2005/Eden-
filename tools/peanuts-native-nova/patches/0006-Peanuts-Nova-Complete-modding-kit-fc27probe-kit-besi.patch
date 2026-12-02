@@ -1,8 +1,8 @@
-From c836194eaf98d477dcf979d8915a3b903f768b15 Mon Sep 17 00:00:00 2001
+From b7b0d3ab08bedd0ef26efc01435e4a4442ba329f Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 28 Nov 2026 21:55:10 +0000
-Subject: [PATCH 6/8] Peanuts Nova: Complete modding kit (fc27probe kit) beside
- the analysis
+Subject: [PATCH 06/10] Peanuts Nova: Complete modding kit (fc27probe kit)
+ beside the analysis
 
 One extraction for every later PC mod: every ebx, the light res, every
 bundle manifest, the legacy files with their collectors (Oodle through
@@ -19,23 +19,23 @@ Claude-Session: https://claude.ai/code/session_01JhXcjJKF2XuMu51A3cumta
  4 files changed, 284 insertions(+), 9 deletions(-)
 
 diff --git a/android/app/build.gradle b/android/app/build.gradle
-index 1468b19a..cc19b274 100644
+index f21f341e..edfd9a4d 100644
 --- a/android/app/build.gradle
 +++ b/android/app/build.gradle
-@@ -527,7 +527,7 @@ if (nxPackEngine == 'native') {
-     }
+@@ -634,7 +634,7 @@ if (nxPackEngine == 'native') {
      def jni = tasks.register('nxPackJni', Sync) {
-         dependsOn xlateCheck
--        from(new File(stage, 'lib')) { include 'libpython3.14.so', 'libnxpack.so', 'libzbicdec.so', 'libcra.so', 'libdmsh_xlate.so', 'libSPIRV-Tools-shared.so' }
-+        from(new File(stage, 'lib')) { include 'libpython3.14.so', 'libnxpack.so', 'libzbicdec.so', 'libcra.so', 'libdmsh_xlate.so', 'libSPIRV-Tools-shared.so', 'libooz.so' }
+         dependsOn xlateCheck, spvnCheck, rwspinCheck, unoodleCheck   // PEANUTS: spvnCheck, rwspinCheck, unoodleCheck
+         from(new File(stage, 'lib')) { include 'libpython3.14.so', 'libnxpack.so', 'libzbicdec.so', 'libcra.so', 'libdmsh_xlate.so', 'libSPIRV-Tools-shared.so' }
+-        from(new File(stage, 'lib')) { include 'libdmsh_spvn.so', 'libdmsh_rwspin.so', 'libunoodle.so' }   // PEANUTS
++        from(new File(stage, 'lib')) { include 'libdmsh_spvn.so', 'libdmsh_rwspin.so', 'libunoodle.so', 'libooz.so' }   // PEANUTS; NOVA: libooz.so (the modding kit's legacy files)
          into nxPack.map { it.dir('jni/arm64-v8a') }
      }
      def pyZip = tasks.register('nxPackPython', Zip) {
 diff --git a/android/app/src/main/java/dev/nxnative/android/MainActivity.java b/android/app/src/main/java/dev/nxnative/android/MainActivity.java
-index 6a406e29..79ea771b 100644
+index 6bc0d225..0edc09f9 100644
 --- a/android/app/src/main/java/dev/nxnative/android/MainActivity.java
 +++ b/android/app/src/main/java/dev/nxnative/android/MainActivity.java
-@@ -1585,7 +1585,29 @@ public final class MainActivity extends Activity {
+@@ -1598,7 +1598,29 @@ public final class MainActivity extends Activity {
                      if (!started) android.widget.Toast.makeText(a, "Une analyse est déjà en cours : voici son avancement", android.widget.Toast.LENGTH_LONG).show();
                      novaProgress(a);
                  })

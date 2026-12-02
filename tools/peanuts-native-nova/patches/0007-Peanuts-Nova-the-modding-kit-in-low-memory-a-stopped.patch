@@ -1,7 +1,7 @@
-From b1485fed3dddd596f91ddec49856b631ab0a1663 Mon Sep 17 00:00:00 2001
+From 664fede03d58d5a3c13d4b09b2010c7aa34207e6 Mon Sep 17 00:00:00 2001
 From: nova <nova@localhost>
 Date: Sat, 28 Nov 2026 23:20:01 +0000
-Subject: [PATCH 7/8] Peanuts Nova: the modding kit in low memory, a stopped
+Subject: [PATCH 07/10] Peanuts Nova: the modding kit in low memory, a stopped
  engine told
 
 The kit kept every decoded legacy file in memory (up to 2 GB) and read large
@@ -16,16 +16,16 @@ copied to Download/PeanutsNova-modding. The 'Low disk space' line (meant for
 the Build, which Nova has not) is gone.
 ---
  .../dev/nxnative/android/MainActivity.java    | 12 +--
- .../main/java/dev/peanuts/ui/GameSheet.java   |  3 +-
+ .../main/java/dev/peanuts/ui/GameSheet.java   |  6 +-
  .../nxnative/android/ModAnalysisService.java  | 77 ++++++++++++++--
  dm/tools/fc27probe.py                         | 87 ++++++++++++++-----
- 4 files changed, 146 insertions(+), 33 deletions(-)
+ 4 files changed, 146 insertions(+), 36 deletions(-)
 
 diff --git a/android/app/src/main/java/dev/nxnative/android/MainActivity.java b/android/app/src/main/java/dev/nxnative/android/MainActivity.java
-index 79ea771b..ff1c9892 100644
+index 0edc09f9..48ed78dc 100644
 --- a/android/app/src/main/java/dev/nxnative/android/MainActivity.java
 +++ b/android/app/src/main/java/dev/nxnative/android/MainActivity.java
-@@ -944,8 +944,8 @@ public final class MainActivity extends Activity {
+@@ -948,8 +948,8 @@ public final class MainActivity extends Activity {
          // NOVA: no Prepare again / Build again (packs come from Peanuts Native: Import pack…); in their place the modding analysis of the game's .nup
          if (g.gameDir.toLowerCase(java.util.Locale.ROOT).endsWith(".nup"))
              pack.addView(new Ui.Setting(this, "🔬", "Analyser pour le modding", v -> {
@@ -36,7 +36,7 @@ index 79ea771b..ff1c9892 100644
                          else novaAnalyse(new File(g.gameDir), g.titleId, g.name);
                      })
                      .value("Lit les archives du jeu sur tous les cœurs · zip dans Download/PeanutsNova-modding").chevron(this).view);
-@@ -1569,8 +1569,8 @@ public final class MainActivity extends Activity {
+@@ -1582,8 +1582,8 @@ public final class MainActivity extends Activity {
      void novaAnalyse(File nup, String titleId, String name) { novaAnalyse(this, nup, titleId, name); }
  
      public static void novaAnalyse(android.app.Activity a, File nup, String titleId, String name) {
@@ -47,7 +47,7 @@ index 79ea771b..ff1c9892 100644
              novaProgress(a);   // one runs: its progress, not a second one
              return;
          }
-@@ -1663,7 +1663,7 @@ public final class MainActivity extends Activity {
+@@ -1676,7 +1676,7 @@ public final class MainActivity extends Activity {
          long t0 = System.currentTimeMillis();
          Runnable tick = new Runnable() { public void run() {
              if (!dlg.isShowing()) return;
@@ -56,7 +56,7 @@ index 79ea771b..ff1c9892 100644
              if (st == null) { text.setText("En attente du moteur d'analyse…"); }
              else {
                  long d = 0, t = 0; try { d = Long.parseLong(st[1]); t = Long.parseLong(st[2]); } catch (NumberFormatException ignored) { }
-@@ -1673,7 +1673,7 @@ public final class MainActivity extends Activity {
+@@ -1686,7 +1686,7 @@ public final class MainActivity extends Activity {
                  if (end) bar.setProgress(st[0].equals("done") ? 1000 : 0); else if (t > 0) bar.setProgress((int) (1000 * d / t));
                  long age = (System.currentTimeMillis() - ModAnalysisService.statusFile(a).lastModified()) / 1000;
                  sub.setText(end ? (st[0].equals("done") ? "Fini." : "Arrêté.")
@@ -66,19 +66,22 @@ index 79ea771b..ff1c9892 100644
                  if (end) return;
              }
 diff --git a/android/app/src/main/java/dev/peanuts/ui/GameSheet.java b/android/app/src/main/java/dev/peanuts/ui/GameSheet.java
-index ca0660f2..6fb28cff 100644
+index 074b8bd8..464dfa12 100644
 --- a/android/app/src/main/java/dev/peanuts/ui/GameSheet.java
 +++ b/android/app/src/main/java/dev/peanuts/ui/GameSheet.java
-@@ -228,8 +228,7 @@ public final class GameSheet {
-                         : defaultFolder != null ? PUi.joined("Default", defaultFolder) : "Default location. Tap to choose a folder.").chevron(a);
-         destination.view.setEnabled(!building);
-         PUi.add(box, destination.view, 12);
--        // Space needed (P4/SpaceEstimate, warn-only — never disables Build, the multiplier is uncalibrated)
--        renderSpaceLine();
-+        // NOVA: no space line ("Low disk space" warned about a Build, and Nova has none)
-         boolean unsupported = chosenVersionState() == LibraryScanner.VersionState.UNSUPPORTED;
-         LinearLayout actions = PUi.row(a);
-         // while another game builds or waits, Build puts this one into the build queue (issue #348), and says so
+@@ -1013,11 +1013,7 @@ public final class GameSheet {
+                 + "folder; Add folder there adds another.", dest), keys(building ? null : new String[] {"A", "Change"}, yKey(), new String[] {"B", "Back"})));
+         View kitRow = KitsUi.sheetRow(a, titleId, title.name, title.packDir);   // the game's build kit and What's new (dev.peanuts.build.Kits)
+         if (kitRow != null) list.addView(kitRow);
+-        // Space
+-        PUi.Setting space = new PUi.Setting(a, "💾", "Space", null);
+-        tile(space, "storage");
+-        list.addView(space.view);
+-        space(space);
++        // NOVA: no Space row ("Low disk space" warned about a Build, and Nova has none)
+         // Companion
+         File root = title.companionRoot();
+         String installed = companion == null ? null : CompanionPort.installedVersion(root, companion.packageName);
 diff --git a/android/app/src/ondevice/java/dev/nxnative/android/ModAnalysisService.java b/android/app/src/ondevice/java/dev/nxnative/android/ModAnalysisService.java
 index 9b392e18..c6064bc0 100644
 --- a/android/app/src/ondevice/java/dev/nxnative/android/ModAnalysisService.java

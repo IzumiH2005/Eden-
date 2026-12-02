@@ -1,8 +1,8 @@
-From e730135c394877ee79cf2a0893a784cd83e1b5f3 Mon Sep 17 00:00:00 2001
+From 0c7d07e90e561d10da9a2984d99fdc2f6c599f5d Mon Sep 17 00:00:00 2001
 From: nova <nova@localhost>
 Date: Sat, 28 Nov 2026 23:36:37 +0000
-Subject: [PATCH 8/8] Peanuts Nova: the kit past a missing cas file, a failure
- that stays failed
+Subject: [PATCH 08/10] Peanuts Nova: the kit past a missing cas file, a
+ failure that stays failed
 
 The index names cas files of every install chunk, but a game may lack some
 (a commentary language: commentaryfull_dut_nl); the kit read one and stopped.

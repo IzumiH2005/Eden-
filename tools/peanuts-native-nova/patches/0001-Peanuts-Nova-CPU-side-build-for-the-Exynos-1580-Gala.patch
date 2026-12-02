@@ -1,8 +1,8 @@
-From 1deb50f88ac11697d35b25558209b813cc938c6f Mon Sep 17 00:00:00 2001
+From 5aae46e7499dedb5a97f9061a54bdad9b058a5d1 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Fri, 27 Nov 2026 17:12:54 +0000
-Subject: [PATCH 1/8] Peanuts Nova: CPU-side build for the Exynos 1580 (Galaxy
- A56)
+Subject: [PATCH 01/10] Peanuts Nova: CPU-side build for the Exynos 1580
+ (Galaxy A56)
 
 On the Galaxy A56 the frame waits for the CPU: Tears of the Kingdom runs
 31 ms a frame with 20 ms of GPU work.
@@ -36,7 +36,7 @@ On the Galaxy A56 the frame waits for the CPU: Tears of the Kingdom runs
  13 files changed, 46 insertions(+), 19 deletions(-)
 
 diff --git a/android/app/build.gradle b/android/app/build.gradle
-index 8073e249..1468b19a 100644
+index 4782b380..f21f341e 100644
 --- a/android/app/build.gradle
 +++ b/android/app/build.gradle
 @@ -56,6 +56,8 @@ def peanutsVersionFile = file('../../peanuts/VERSION')
@@ -48,7 +48,7 @@ index 8073e249..1468b19a 100644
  def nxLsfg = providers.gradleProperty('nxLsfg').getOrElse('true') != 'false'
  // Preparing the game on the phone (android/ONDEVICE.md): "+ Add game" on a dump without a usable pack offers Prepare, which runs PackService (a foreground service
  // in :pack) with the embedded packer: CPython 3.14 with the repository's tools, the translator (libdmsh_xlate.so) and SPIRV-Tools (libSPIRV-Tools-shared.so). Part of
-@@ -371,6 +373,7 @@ android {
+@@ -431,6 +433,7 @@ android {
              cmake {
                  // PEANUTS: -PnxGenericHost=true builds one libnxhost.so/libnxlaunch.so that loads any of nxGames' profiles at
                  // run time, instead of a compiled-in pair per title - gated here, not on by default, so the per-title path (today's APK) stays available.
@@ -77,7 +77,7 @@ index 463f4024..1ad22a1d 100644
  
      private void readCpu() {
 diff --git a/android/app/src/main/java/dev/nxnative/android/Prefs.java b/android/app/src/main/java/dev/nxnative/android/Prefs.java
-index 6e7a5ca9..7cab7c04 100644
+index 73caeb09..a4407dfc 100644
 --- a/android/app/src/main/java/dev/nxnative/android/Prefs.java
 +++ b/android/app/src/main/java/dev/nxnative/android/Prefs.java
 @@ -52,8 +52,9 @@ final class Prefs {
@@ -114,10 +114,10 @@ index 7e81247d..84395d08 100644
          main = list.isEmpty() ? null : list.get(0);
          return main;
 diff --git a/android/app/src/main/java/dev/peanuts/ui/SettingsHelp.java b/android/app/src/main/java/dev/peanuts/ui/SettingsHelp.java
-index 2af9416d..1cda40ba 100644
+index 80d2a73a..b87660ca 100644
 --- a/android/app/src/main/java/dev/peanuts/ui/SettingsHelp.java
 +++ b/android/app/src/main/java/dev/peanuts/ui/SettingsHelp.java
-@@ -50,7 +50,7 @@ public final class SettingsHelp {
+@@ -55,7 +55,7 @@ public final class SettingsHelp {
          put(m, "Dynamic resolution", "Lets a game draw smaller while a scene is heavy, so its frame rate holds.", "40%");
          put(m, "Frame rate cap", "The highest frame rate games run at. A lower cap saves battery and keeps the device cooler.", "60 fps");
          put(m, "Frame generation", "Draws frames between the game's own, for smoother motion with a little more input delay. Needs Lossless.dll.", "Off");
@@ -127,11 +127,11 @@ index 2af9416d..1cda40ba 100644
          // Controls
          put(m, "Button mapping", "Which button of your controller presses which Switch button. A game can have its own.", null);
 diff --git a/android/host/CMakeLists.txt b/android/host/CMakeLists.txt
-index e19d1786..5ff74fb1 100644
+index 729227d2..6d41639e 100644
 --- a/android/host/CMakeLists.txt
 +++ b/android/host/CMakeLists.txt
-@@ -140,10 +140,10 @@ function(nxhost_add tgt game)
-   target_compile_definitions(${tgt} PRIVATE _GNU_SOURCE DM_NUP_ZSTD DM_NSP_DIRECT NX_COOP_VENDOR=${NX_COOP_VENDOR} $<$<BOOL:${NX_LSFG}>:NX_LSFG>)   # PEANUTS: DM_NSP_DIRECT (the reader of dumps is linked: NSP_C above)
+@@ -146,10 +146,10 @@ function(nxhost_add tgt game)
+   target_compile_definitions(${tgt} PRIVATE _GNU_SOURCE DM_NUP_ZSTD DM_NSP_DIRECT PN_AMIIBO NX_COOP_VENDOR=${NX_COOP_VENDOR} $<$<BOOL:${NX_LSFG}>:NX_LSFG>)   # PEANUTS: DM_NSP_DIRECT (the reader of dumps is linked: NSP_C above), PN_AMIIBO (loader.c's hook into peanuts_amiibo.c)
    # As the Mac host (-O1 -g -Wall -Wno-unused-function). Hidden visibility: the assembly reaches C symbols with adrp, which a shared library allows only for symbols it binds itself
    # -Wno-format: the host prints uint64_t with %ll* (unsigned long long on Darwin, unsigned long on Linux: the same 64 bits)
 -  target_compile_options(${tgt} PRIVATE -O1 -g -Wall -Wno-unused-function -Wno-format -fvisibility=hidden)
@@ -143,10 +143,10 @@ index e19d1786..5ff74fb1 100644
    target_link_options(${tgt} PRIVATE -Wl,-Bsymbolic -Wl,--no-undefined -Wl,--error-limit=0 -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/libnxhost.map)
    set_target_properties(${tgt} PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/libnxhost.map)
    target_link_libraries(${tgt} PRIVATE vpx dav1d zstddec aaudio mediandk android log m dl z)   # libvulkan.so is opened at run time (vka_dev.c)
-@@ -170,9 +170,9 @@ function(nxhost_add_generic tgt)
+@@ -176,9 +176,9 @@ function(nxhost_add_generic tgt)
    set_target_properties(${tgt} PROPERTIES LINKER_LANGUAGE CXX)
    target_include_directories(${tgt} PRIVATE ${GEN_INC} ${GEN} ${PROFILE_DIR} ${GFX}/nvn/include ${TP}/vulkan-headers/include ${TP}/libvpx ${TP}/libvpx/config ${TP}/dav1d/include ${TP}/stb_vorbis ${HOST} ${NX_COOP_VENDOR_DIR})   # (the co-op module, as the per-title hosts)
-   target_compile_definitions(${tgt} PRIVATE _GNU_SOURCE DM_NUP_ZSTD DM_NSP_DIRECT NX_COOP_VENDOR=${NX_COOP_VENDOR} $<$<BOOL:${NX_LSFG}>:NX_LSFG>)   # PEANUTS: DM_NSP_DIRECT (the reader of dumps is linked: NSP_C above)
+   target_compile_definitions(${tgt} PRIVATE _GNU_SOURCE DM_NUP_ZSTD DM_NSP_DIRECT PN_AMIIBO NX_COOP_VENDOR=${NX_COOP_VENDOR} $<$<BOOL:${NX_LSFG}>:NX_LSFG>)   # PEANUTS: DM_NSP_DIRECT (the reader of dumps is linked: NSP_C above), PN_AMIIBO (loader.c's hook into peanuts_amiibo.c)
 -  target_compile_options(${tgt} PRIVATE -O1 -g -Wall -Wno-unused-function -Wno-format -fvisibility=hidden)
 +  target_compile_options(${tgt} PRIVATE -O2 -g -Wall -Wno-unused-function -Wno-format -fvisibility=hidden)   # NOVA: -O2 for the whole host (was the Mac host's -O1)
    file(GLOB VKA_C ${GFX}/vk_android/*.c)
@@ -156,7 +156,7 @@ index e19d1786..5ff74fb1 100644
    set_target_properties(${tgt} PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/libnxhost.map)
    target_link_libraries(${tgt} PRIVATE vpx dav1d zstddec aaudio mediandk android log m dl z)
 diff --git a/dm/gfx/vk_android/vka_auto.h b/dm/gfx/vk_android/vka_auto.h
-index 6e6aecdd..65c8dc70 100644
+index 50767fb3..9a3f10ae 100644
 --- a/dm/gfx/vk_android/vka_auto.h
 +++ b/dm/gfx/vk_android/vka_auto.h
 @@ -12,7 +12,7 @@
@@ -168,7 +168,7 @@ index 6e6aecdd..65c8dc70 100644
  
  typedef struct {
      int driver_id;          // VkPhysicalDeviceDriverProperties.driverID
-@@ -30,6 +30,7 @@ typedef struct { const char *key, *why; char val[8]; } vka_auto_rule;   // why:
+@@ -31,6 +31,7 @@ typedef struct { const char *key, *why; char val[8]; } vka_auto_rule;   // why:
  // The rules that hold for in, in a fixed order; returns how many (at most max)
  static inline int vka_auto_rules(const vka_auto_in *in, vka_auto_rule *o, int max) {
      int n = 0, q = in->driver_id == VKA_DRV_QCOM, t = in->driver_id == VKA_DRV_TURNIP;
@@ -176,7 +176,7 @@ index 6e6aecdd..65c8dc70 100644
  #define VKA_AUTO_ADD(c, k, v, w) do { if ((c) && n < max) { o[n].key = (k); o[n].why = (w); snprintf(o[n].val, sizeof o[n].val, "%d", (int)(v)); n++; } } while (0)
      VKA_AUTO_ADD(q && in->mesh_ext, "DM_VK_MESH", 0, "mesh draws through compute");                          // vka_dev.c mesh_qcom
      VKA_AUTO_ADD(in->qcom_old && in->vin_dyn_ext, "DM_VK_VIN_DYN", 0, "driver version before 512.800");     // vka_dev.c
-@@ -42,8 +43,8 @@ static inline int vka_auto_rules(const vka_auto_in *in, vka_auto_rule *o, int ma
+@@ -44,8 +45,8 @@ static inline int vka_auto_rules(const vka_auto_in *in, vka_auto_rule *o, int ma
      VKA_AUTO_ADD(t, "DM_VK_SUBGROUP_GS", 0, NULL);                                                           // vka_shader.c sg_plan
      VKA_AUTO_ADD(t, "DM_VK_SHUFFLE_LDS", 1, NULL);                                                           // vka_shader.c shuffle_plan
      VKA_AUTO_ADD(t, "DM_VK_QUAD_SHFL", 1, NULL);                                                             // vka_shader.c quad shuffles (PEANUTS)
@@ -186,14 +186,14 @@ index 6e6aecdd..65c8dc70 100644
 +    VKA_AUTO_ADD(t || q || r, "DM_VK_PUSH_DELTA", 1, NULL);                                               // vka_draw.c partial pushes (PEANUTS: #503; NOVA: RADV)
      VKA_AUTO_ADD(q && in->prof_one_lane, "DM_VK_ONE_LANE", 1, "the profile's subgroup_one_lane");            // vka_shader.c one_lane_env
      VKA_AUTO_ADD(q, "DM_VK_GS_FILL", 1, NULL);                                                               // vka_shader.c gs_fill
-     VKA_AUTO_ADD(q && !in->memu && in->prof_prepass_cut, "DM_VK_MESH_PREPASS_SKIP", 1, "the profile's mesh_prepass_cut, mesh shaders on");   // vka_draw.c mesh_cut
+     VKA_AUTO_ADD(q, "DM_VK_IMG_DECL", 0, NULL);                                                              // vka_shader.c, vka_imgdecl.h (PEANUTS)
 diff --git a/dm/gfx/vk_android/vka_dev.c b/dm/gfx/vk_android/vka_dev.c
-index 5477fb72..3920ccee 100644
+index 6022ce39..da47d389 100644
 --- a/dm/gfx/vk_android/vka_dev.c
 +++ b/dm/gfx/vk_android/vka_dev.c
-@@ -12,7 +12,8 @@
- #include "../../peanuts/peanuts_memory_probe.h"   // PEANUTS: guest-buffer remap probe (#47)
+@@ -13,7 +13,8 @@
  #include "vka_tlsig.h"
+ #include "vk_android.h"   // PEANUTS: vka_guest_enabled
  #include "vka_auto.h"
 -_Static_assert(VKA_DRV_QCOM == VK_DRIVER_ID_QUALCOMM_PROPRIETARY && VKA_DRV_TURNIP == VK_DRIVER_ID_MESA_TURNIP, "vka_auto.h driver IDs");
 +_Static_assert(VKA_DRV_QCOM == VK_DRIVER_ID_QUALCOMM_PROPRIETARY && VKA_DRV_TURNIP == VK_DRIVER_ID_MESA_TURNIP && VKA_DRV_RADV == VK_DRIVER_ID_MESA_RADV &&
@@ -202,25 +202,25 @@ index 5477fb72..3920ccee 100644
  // One "[auto] KEY=value because driver_id=N (name)" line for each automatic default by driver this device takes (vka_auto.h), once per run at device creation; a switch
  // that is set (env.txt, the launcher, live control before this point) prints nothing: its value is the player's
 diff --git a/dm/gfx/vk_android/vka_draw.c b/dm/gfx/vk_android/vka_draw.c
-index 49d717d5..54df8e96 100644
+index c861ddf0..f30c93ae 100644
 --- a/dm/gfx/vk_android/vka_draw.c
 +++ b/dm/gfx/vk_android/vka_draw.c
-@@ -1816,7 +1816,9 @@ static int push_same(VkPipelineBindPoint bp, VkPipelineLayout layout) {
-     // only those are pushed. Vulkan lets push descriptors be updated incrementally; the others stay as the last push left them (until the set is disturbed: a new command
-     // buffer or part, a set bound in its place, which forget g_pd)
-     g_dwn = 0;
--    if (VKA_ENV("DM_VK_PUSH_DELTA", V.driver_id == VK_DRIVER_ID_MESA_TURNIP || V.driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY) && g_pd[c].n == k && g_pd[c].w[0] == buf[0] && g_pd[c].w[1] == buf[1]) {   // PEANUTS: #503 #505 #562 #563
+@@ -1970,7 +1970,9 @@ static int push_same(VkPipelineBindPoint bp, VkPipelineLayout layout) {
+     int c = bp == VK_PIPELINE_BIND_POINT_COMPUTE;
+     size_t need = 2 + (size_t)g_w.n * 4;
+     int dedup = VKA_ENV("DM_VK_PUSH_DEDUP", 1);
+-    int delta = VKA_ENV("DM_VK_PUSH_DELTA", V.driver_id == VK_DRIVER_ID_MESA_TURNIP || V.driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY);
 +    // NOVA: RADV too. Its push set keeps its words between pushes of one command buffer and bind point (radv_init_push_descriptor_set reallocates only for a larger
 +    // layout, and a delta follows a push of the same layout), and the set is uploaded whole at the draw, so the CPU writes only the changed descriptors
-+    if (VKA_ENV("DM_VK_PUSH_DELTA", V.driver_id == VK_DRIVER_ID_MESA_TURNIP || V.driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY || V.driver_id == VK_DRIVER_ID_MESA_RADV) && g_pd[c].n == k && g_pd[c].w[0] == buf[0] && g_pd[c].w[1] == buf[1]) {   // PEANUTS: #503 #505 #562 #563
-         int ok = 1;
-         for (uint32_t i = 0; i < g_w.n && ok; i++) {
-             const uint64_t *a = g_pd[c].w + 2 + 4 * (size_t)i, *b = buf + 2 + 4 * (size_t)i;
++    int delta = VKA_ENV("DM_VK_PUSH_DELTA", V.driver_id == VK_DRIVER_ID_MESA_TURNIP || V.driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY || V.driver_id == VK_DRIVER_ID_MESA_RADV);
+     // Single-pass fast path when layout and descriptor count match the previous push: compare and update g_pd[c].w in place.
+     if (g_pd[c].n == need && g_pd[c].w[0] == (uint64_t)layout && g_pd[c].w[1] == g_w.n) {
+         int same_meta = 1;
 diff --git a/dm/gfx/vk_android/vka_pso.c b/dm/gfx/vk_android/vka_pso.c
-index b597a786..7cb57e0a 100644
+index 51b77179..db8a06ed 100644
 --- a/dm/gfx/vk_android/vka_pso.c
 +++ b/dm/gfx/vk_android/vka_pso.c
-@@ -1445,7 +1445,8 @@ static void *cw_main(void *a) {
+@@ -1755,7 +1755,8 @@ static void *cw_main(void *a) {
      return NULL;
  }
  static void cw_start(void) {
@@ -231,11 +231,11 @@ index b597a786..7cb57e0a 100644
  }
  // PEANUTS end
 diff --git a/dm/host/tests/t_android_auto.c b/dm/host/tests/t_android_auto.c
-index 7a1be25d..88219bf5 100644
+index 3deaeb0f..476db58b 100644
 --- a/dm/host/tests/t_android_auto.c
 +++ b/dm/host/tests/t_android_auto.c
-@@ -55,6 +55,11 @@ int main(void) {
-     CHECK(!val(r, n, "DM_VK_VIN_DYN"), "old Qualcomm without the extension: nothing to turn off");
+@@ -72,6 +72,11 @@ int main(void) {
+     // PEANUTS end
  
      // Another driver (Mali, 9): nothing; the cap on the output is kept
 +    // NOVA: Xclipse. RADV: the compute warm-up and partial pushes; Samsung's own driver: the compute warm-up only (its push descriptors not read here)
@@ -243,14 +243,14 @@ index 7a1be25d..88219bf5 100644
 +    CHECK(n == 2 && (v = val(r, n, "DM_VK_CS_WARM")) && !strcmp(v, "1") && (v = val(r, n, "DM_VK_PUSH_DELTA")) && !strcmp(v, "1"), "RADV: the compute warm-up and partial pushes only");
 +    n = vka_auto_rules(&(vka_auto_in){.driver_id = VKA_DRV_SAMSUNG, .mesh_ext = 1, .vin_dyn_ext = 1, .prof_one_lane = 1, .prof_prepass_cut = 1, .prof_oq_split = 1}, r, 16);
 +    CHECK(n == 1 && (v = val(r, n, "DM_VK_CS_WARM")) && !strcmp(v, "1"), "Samsung: the compute warm-up only");
-     CHECK(vka_auto_rules(&(vka_auto_in){.driver_id = 9, .mesh_ext = 1, .vin_dyn_ext = 1, .prof_one_lane = 1, .prof_prepass_cut = 1, .prof_oq_split = 1}, r, 16) == 0, "other driver: no rule");
+     CHECK(vka_auto_rules(&(vka_auto_in){.driver_id = 9, .mesh_ext = 1, .vin_dyn_ext = 1, .prof_one_lane = 1, .prof_prepass_cut = 1, .prof_oq_split = 1, .prof_push_desc_off = 1}, r, 16) == 0, "other driver: no rule");   // PEANUTS: push_desc_qcom_old
      CHECK(vka_auto_rules(&(vka_auto_in){.driver_id = VKA_DRV_TURNIP}, r, 2) == 2, "at most max rules");
  
 diff --git a/docs/advanced_settings.tsv b/docs/advanced_settings.tsv
-index a71c728b..f76a49d5 100644
+index f28fabc3..433f0b08 100644
 --- a/docs/advanced_settings.tsv
 +++ b/docs/advanced_settings.tsv
-@@ -485,7 +485,7 @@ DM_VK_CS_ASYNC_RETYPE	developer	Graphics			text			both
+@@ -518,7 +518,7 @@ DM_VK_CS_IMG_ALIAS	developer	Graphics			text			both
  DM_VK_CS_LANE	developer	Performance			text			both						
  DM_VK_CS_LANE_MEM_MB	developer	Performance			text			both						
  DM_VK_CS_SHARED_OVER	developer	Diagnostics			text			both						
@@ -258,21 +258,21 @@ index a71c728b..f76a49d5 100644
 +DM_VK_CS_WARM	developer	Performance			text		1 on Turnip, RADV and Samsung's Xclipse driver, 0 elsewhere; DM_VK_CS_WARM=1 forces it on	both						
  DM_VK_CS_WARM_MAX	developer	Performance			text			both						
  DM_VK_CS_WARM_STOP_MS	developer	Performance			text			both						
- DM_VK_DEVICE_FAULT	developer	Graphics			text			both						
-@@ -692,7 +692,7 @@ DM_VK_PSO_PREP_MEM_MB	developer	Memory			text			both
+ DM_VK_CUBE_VIEW_FIX	developer	Graphics			text			both						
+@@ -734,7 +734,7 @@ DM_VK_PSO_PREP_MIN_AVAIL_MB	developer	Memory			text			both
  DM_VK_PSO_PREP_THREADS	developer	Performance			text			both						
  DM_VK_PSO_SLOTS	developer	Performance			text		1 with Turnip, 4 with other drivers	both						
  DM_VK_PUSH_DEDUP	developer	Graphics			text			both						
 -DM_VK_PUSH_DELTA	developer	Diagnostics			text		1 on Turnip and Qualcomm, 0 on other drivers	both						
 +DM_VK_PUSH_DELTA	developer	Diagnostics			text		1 on Turnip, Qualcomm and RADV, 0 on other drivers	both						
+ DM_VK_PUSH_DESC	developer	Diagnostics			text		Per profile: 0 (off) with Qualcomm's driver before 512.800 when the game profile asks for it, 1 (on) otherwise	both						
  DM_VK_QS_TRACE	developer	Diagnostics			text			both						
  DM_VK_QUAD_SHFL	developer	Graphics			text		1 with Turnip, 0 with other drivers	both						
- DM_VK_RANGE_WATCH	developer	Diagnostics			text			both						
 diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
-index 75cfa400..0766db58 100644
+index 9be902ce..3fa4e102 100644
 --- a/docs/env_switches.tsv
 +++ b/docs/env_switches.tsv
-@@ -483,7 +483,7 @@ DM_VK_CS_ASYNC_RETYPE	switch	`0` (Android, live, 1; with `DM_VK_CS_ASYNC`) a com
+@@ -516,7 +516,7 @@ DM_VK_CS_IMG_ALIAS	switch	`1` (Android, live, off) copy a read-only compute stor
  DM_VK_CS_LANE	switch	`=<n>` (Android, restart, 2; at most 2) threads of the compute lane: compute pipelines made in the background (`DM_VK_CS_ASYNC`) get a queue of their own, built outside the graphics gate, cheapest first, so a compute build no longer holds the gate's slot while draws' graphics pipelines wait; `0` no lane, compute through the graphics queue as before [PEANUTS]
  DM_VK_CS_LANE_MEM_MB	switch	`=<MiB>` (Android, restart, 1024; `0` never) the compute lane (`DM_VK_CS_LANE`) waits before each build while the phone has less memory available than this [PEANUTS]
  DM_VK_CS_SHARED_OVER	diagnostic	`1` (Android, live, off) makes compute programs whose shared memory exceeds the device's `maxComputeSharedMemorySize` anyway (by default they are not made and their dispatches are skipped); an A/B
@@ -280,16 +280,16 @@ index 75cfa400..0766db58 100644
 +DM_VK_CS_WARM	switch	`0`/`1` (Android, restart; 1 on Turnip, RADV and Samsung's Xclipse driver, 0 elsewhere; `DM_VK_CS_WARM=1` forces it on) the compute warm-up: after the startup prewarm, one background thread at nice 10 makes the pipelines of the shader library's compute shaders, cheapest first, before the game first dispatches them (`.heavy` shaders and retyped variants left out); the log's `compute warm-up:` line gives the counts [PEANUTS]
  DM_VK_CS_WARM_MAX	switch	`=<n>` (Android, restart, 256) the compute warm-up (`DM_VK_CS_WARM`) leaves a library with more compute shaders than this alone (a game with thousands ran a phone out of GPU memory); `0` off [PEANUTS]
  DM_VK_CS_WARM_STOP_MS	switch	`=<ms>` (Android, restart, 1000; `0` never) the compute warm-up (`DM_VK_CS_WARM`) stops after one build longer than this, as the rest (cheapest first) cost as much or more [PEANUTS]
- DM_VK_DEVICE_FAULT	switch	`0` (Android, restart, 1) leaves `VK_EXT_device_fault` off; by default, on a device that has it, a lost device's fault report (the driver's description, the faulting GPU addresses and their kind, the vendor's codes) is printed after the `GPU hang` lines (`vka_dev.c` `fault_report`)
-@@ -690,7 +690,7 @@ DM_VK_PSO_PREP_MEM_MB	switch	`=<n>` (Android, restart, 10000) the RAM in MiB fro
+ DM_VK_CUBE_VIEW_FIX	switch	`1` (Android, views made after a change; default off) a sampled cube view of one layer over a square, single-sample six-layer texture is widened to its six faces (NVN counts cubes where Vulkan counts faces), instead of no view; the log notes the first one (`vka_tex.c` `view_of`) [PEANUTS]
+@@ -732,7 +732,7 @@ DM_VK_PSO_PREP_MIN_AVAIL_MB	switch	`=<n>` (Android, restart, 1024; 0 no check) t
  DM_VK_PSO_PREP_THREADS	switch	`=<n>` (Android, restart, 4; 1 to 8) threads of the preparing step (`DM_VK_PSO_PREP`): Super Mario Odyssey's 20,740 programs took 123 s on 4 threads on an AYN Thor (Turnip) [PEANUTS]
  DM_VK_PSO_SLOTS	switch	`=<n>` (Android, live: at the next refresh, 1 on Turnip (driverID `VK_DRIVER_ID_MESA_TURNIP`), 4 on other drivers; at most 8; `1` one at a time) background pipeline compiles that run at once at most; fewer while MemAvailable is under 2 GiB plus 512 MiB a compile, or the memory maps are near 75 % of vm.max_map_count (10,000 maps a compile), never fewer than one (`vka_psogate.h` vkpg_slots, vkpg_cap_default); not used with `DM_VK_PREWARM_OVERLAP=1`. One on Turnip because Mario Kart World lost the device there with 4 (open)
  DM_VK_PUSH_DEDUP	switch	`0` (Android, live, 1) a push descriptor update equal to the last one of its bind point is pushed again instead of skipped
 -DM_VK_PUSH_DELTA	switch	`0` / `1` (Android, live; default `1` on Turnip (`VK_DRIVER_ID_MESA_TURNIP`) and Qualcomm (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`), `0` on other drivers) push descriptor updates write only the descriptors that changed since the last push of the same set; `0` pushes the whole set
 +DM_VK_PUSH_DELTA	switch	`0` / `1` (Android, live; default `1` on Turnip (`VK_DRIVER_ID_MESA_TURNIP`), Qualcomm (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`) and RADV (`VK_DRIVER_ID_MESA_RADV`), `0` on other drivers) push descriptor updates write only the descriptors that changed since the last push of the same set; `0` pushes the whole set
+ DM_VK_PUSH_DESC	switch	`0` / `1` (Android, live: pipeline layouts made after a change; default per profile: `0` on Qualcomm's driver before 512.800 (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`, version 512.x below 512.800) when the game profile's `push_desc_qcom_old` is `off`, `1` otherwise) [PEANUTS] draw and compute pipeline layouts use `VK_KHR_push_descriptor`; `0` allocates and binds descriptor sets instead (the replay's helper passes keep push descriptors). Not off for every game on those drivers: it cost Breath of the Wild about 45 % more replay CPU on 512.676 ([rendering.md](reference/rendering.md#push-descriptors-corrupt-deferred-ubo-updates-inside-a-render-pass-on-qualcomms-driver-android))
  DM_VK_QS_TRACE	diagnostic	`=<n>` (Android, restart, default 512; `0` off) keeps the last n events of the GPU-wait scheduler and the submissions (each submission taken, park, wait that held at once with the value it saw and its source, release, valve, replayed event signal, commit with its timeline signal, part split, event value the completion thread wrote, present, CPU fence wait, failed submit) and prints them oldest first when a GPU hang is declared (`vka_worker.c` "The GPU-wait trace"); nothing is logged otherwise
  DM_VK_QUAD_SHFL	switch	`0` / `1` (Android, restart; default 1 on Turnip, 0 on other drivers (Qualcomm's untested)) a pixel shader's warp shuffles inside a quad (the translator's ShuffleXor / Shuffle helper with a constant index and a mask that keeps every source lane in its quad) become quad swaps and broadcasts (`vka_spv_quad_shfl`), which keep helper invocations: Turnip may end helper lanes before a plain shuffle reads them (Luigi's Mansion 3's coloured lines along triangle edges, #283) [PEANUTS]
- DM_VK_RANGE_WATCH	diagnostic	`=<hex addr>[+<hex bytes>]` (Android, restart; default 16 bytes, at most 64) finds who writes those guest bytes whatever the path (a storage binding, a store through a loaded address, a copy, a fill, inline data): the GPU copies them before a submission's first dispatch or transfer and after each one, and each step that changed them is logged with its shader key or transfer (`range watch`), then what the CPU reads once the submission is done; draws show at the next step or the submission's end
 -- 
 2.43.0
 

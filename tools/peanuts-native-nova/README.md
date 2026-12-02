@@ -1,6 +1,6 @@
 # Peanuts Nova
 
-[Peanuts Native](https://github.com/igawa6/peanuts-native) **0.1.9** (tag `v0.1.9-1`) recompilé pour le
+[Peanuts Native](https://github.com/igawa6/peanuts-native) **0.1.10** (tag `v0.1.10-1`) recompilé pour le
 processeur de l'**Exynos 1580** (Galaxy A56), avec des changements qui allègent le travail du processeur.
 
 S'installe **à côté** de Peanuts Native : application « Peanuts Nova », paquet `dev.nxnative.android.nova`,
@@ -33,9 +33,18 @@ L'étape la plus lente fixe les FPS. Le replay est la plus lourde, et ton cœur 
 
 Rien d'autre ne change : même traduction de shaders, mêmes profils de jeux, mêmes réglages.
 
+### Passage à la 0.1.10
+
+Les 9 changements de Nova sont reportés sur la 0.1.10 (patchs 0001 à 0009), plus le **Kit code** (patch 0010). Ce
+que la 0.1.10 apporte est gardé : nouvelle fiche du jeu, envoi des descripteurs en une passe (`push_same`), décodeur
+Oodle intégré, nouveaux réglages (`DM_VK_PUSH_DESC`, `DM_VK_DEPTH_ONLY_BLEND`, `DM_VK_CUBE_VIEW_FIX`). Le `DM_VK_PUSH_DELTA`
+de Nova reste actif avec RADV par-dessus le `push_same` de l'officiel. Dans la nouvelle fiche du jeu, le gros bouton jaune
+devient **Analyser pour le modding**, la carte « Rebuild » devient une carte **Modding**, « Build anyway » et la ligne
+d'espace disque sont retirés.
+
 ## La préparation des jeux (Build)
 
-Nova contient le vrai préparateur, reconstruit depuis le code source de la 0.1.9 (`peanuts/scripts/ondevice-stage.sh` :
+Nova contient le vrai préparateur, reconstruit depuis le code source de la 0.1.10 (`peanuts/scripts/ondevice-stage.sh` :
 Python 3.14, Capstone, lz4, le traducteur de shaders en .NET NativeAOT, SPIRV-Tools, le worker de découpe). Elle a été
 vérifiée pour le Xclipse :
 
@@ -49,7 +58,7 @@ vérifiée pour le Xclipse :
 
 Changer ces valeurs aurait changé la bibliothèque de shaders sans gain : les packs de l'officiel ne seraient plus
 compatibles. Elles restent identiques, et l'empreinte de la bibliothèque (`DMSH_VK_CHAIN` `ed3afea18bbf`) est celle de
-Peanuts Native 0.1.9 : un pack préparé par l'une des deux applications fonctionne dans l'autre.
+Peanuts Native 0.1.9 : un pack préparé par l'une des deux applications fonctionne dans l'autre. (Valeurs vérifiées sur la 0.1.9 ; la 0.1.10 garde la même règle : Nova ne change pas la bibliothèque de shaders, donc ses packs restent ceux de l'officiel de même version.)
 
 **Non mesuré sur un vrai Galaxy A56** : à comparer avec Peanuts Native, au même endroit et dans les mêmes
 réglages (FPS, FT et 1 %L de l'overlay).
@@ -91,12 +100,25 @@ tessellation, de géométrie et de mesh. Pas besoin de refaire la préparation. 
 geometry) : `1` par défaut, `2` toutes les opérations de tous les stades (traduction exacte, plus lent), `0` coupé.
 La ligne `precise positions` du journal compte les modules touchés.
 
+**Kit code** (bouton **Plus…** de la fenêtre de l'analyse, patch 0010) : le code du jeu tel qu'il est livré, pour
+construire le gestionnaire de mods FC (un module subsdk qui s'accroche au système de fichiers de Frostbite). Lance
+`fc27probe.py code` et écrit `Download/PeanutsNova-modding/<titre>-code-<date>.zip` :
+
+| Dossier du zip | Contenu |
+|---|---|
+| `exefs/` | `main`, `sdk`, `subsdk*`, `rtld`, `main.npdm` du paquet qui tourne (la mise à jour la plus haute) : les NSO d'origine, pas la traduction de Peanuts |
+| `romfs/` | chaque `.nro` / `.nrr` / `.nrs` (dont `Engine.Render.Core2.PlatformNvn.nrs`), chaque `layout.toc`, les fichiers `initfs` |
+| `listing.tsv` | chaque fichier RomFS, sa taille et son stockage dans le `.nup` |
+| `info.txt` | paquets et versions (numéro et affichage), taille et SHA-256 de chaque fichier, build ID de chaque NSO |
+
+À refaire après chaque mise à jour du jeu. Ce sont des fichiers du jeu : pour son propre usage, à ne pas partager ni
+mettre dans un dépôt.
+
 ## Installer et récupérer ses jeux
 
-1. Installer `peanuts-nova-0.1.9-a56.apk`, ouvrir **Peanuts Nova** et accorder l'accès à tous les fichiers.
-2. Ajouter le jeu et lancer **Build**, comme dans l'officiel. Pour éviter une nouvelle préparation, on peut
-   aussi reprendre celle de l'officiel : **Export pack…** sur la page du jeu dans Peanuts Native, puis
-   **Import pack…** dans Nova.
+1. Installer `peanuts-nova-0.1.10-a56.apk` (elle remplace la 0.1.9 de Nova sans perdre les données), ouvrir **Peanuts Nova** et accorder l'accès à tous les fichiers.
+2. Ajouter le jeu, puis reprendre la préparation de l'officiel : **Export pack…** sur la page du jeu dans
+   Peanuts Native, puis **Import pack…** dans Nova (Nova n'a plus de Build).
 3. Sauvegardes : **Back up saves** dans l'officiel, puis **Import save** (ou **Restore saves**) dans Nova depuis
    `Switch2/save-backups/<title ID>/`.
 4. Réinstaller le pilote GPU (radv-xclipse ou Nova) dans Settings › GPU driver.
@@ -107,8 +129,8 @@ on peut l'activer aussi dans l'officiel, ou le couper dans Nova.
 ## Reconstruire
 
 `./build-nova.sh [checkout peanuts-native]` (SDK Android avec NDK 28.2.13676358 et CMake 3.22.1 dans
-`$ANDROID_HOME`, JDK 17+, python3 avec fontTools, zsh, SDK .NET 10). Le script récupère le tag `v0.1.9-1`, applique
-`patches/`, construit le préparateur dans `stage-work/` et écrit l'APK dans `dist/`. L'APK est signé avec une clé de
+`$ANDROID_HOME`, JDK 17+, python3 avec fontTools, zsh, SDK .NET 10). Le script récupère le tag `v0.1.10-1`, applique
+`patches/`, construit le préparateur dans `stage-work/` (`dotnet` doit être dans le `PATH` ; la 0.1.10 vérifie aussi `libdmsh_spvn.so`, `libdmsh_rwspin.so` et `libunoodle.so` contre l'arbre) et écrit l'APK dans `dist/`. L'APK est signé avec une clé de
 débogage.
 
 Licence : Peanuts Native est sous GPL-3.0-or-later ; ces changements aussi.
