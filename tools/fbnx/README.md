@@ -155,3 +155,19 @@ Un joueur est relié à son bundle de tête par la table `content/common/configs
 (res `428ec9d4`, 1,6 Mio, dans `contentlaunchsb`) ; le FIFA Editor Tool la complète à l'installation. Ajouter une tête =
 nouveau bundle (toc + manifeste), entrée dans cette table, et dans la base d'effectifs `headclasscode` 1 → 0.
 
+
+## Facemaking maison (photos → visage FC 27 Switch, 02/12/2026)
+
+Approche 2D, comme les facemakers « Photoshop » : la forme 3D d'EA et ses cheveux restent, seule la peau du visage change.
+
+1. Décoder les textures du joueur depuis items.zip (`face_<id>_0_0_color` BC1, `_specmask` BC4, 512², 10 mips, swizzle Tegra : `nxtex.nx_levels`).
+2. `facelm.py <face_landmarker.task> photo1 photo2 color_bc1.png` : 478 repères MediaPipe sur les photos **et** sur la texture dépliée du jeu.
+3. `facephoto.py <dossier> photo1 photo2` : warp par triangles (Delaunay sur les repères UV), fusion des photos (orientation, résolution),
+   dé-éclairage en Lab (éclairage lent des photos remplacé par celui de la texture EA), reflets atténués ; paupières EA gardées
+   (les globes oculaires sont des maillages à part), narines et pores EA réinjectés ; poils du visage → specmask assombri. → `new_color.png`, `new_specmask.png`.
+4. `facetex.py <analyse> <items.zip> <out.zip> --set face_<id>_0_0_color=new_color.png --set face_<id>_0_0_specmask=new_specmask.png --base <mod>.zip` :
+   encode (etcpak, mips en lumière linéaire), swizzle, ajoute les chunks au cas commentaryfull et repointe les .toc (tables de chunks + bundles),
+   en vérifiant que chaque enregistrement est encore celui du jeu. Sans copie du cas d'origine dans items.zip, il faut `--base` (le mod qu'on remplace).
+
+Limites : pas de nouvelle forme de tête (il faudrait `content/character/createplayer/male_0/basehead_0_mesh`, absent du kit : Data contentlaunchsb.toc
+bundle 10253 / Patch 1537), ni de nouvelle coiffure ; la texture des cheveux peut être recolorée de la même façon (`hair_<id>_0_0_color`, BC3).
