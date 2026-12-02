@@ -112,8 +112,24 @@ photo_lab = out_lab / np.maximum(wsum, 1e-6)[..., None]
 base = photo_lab[..., 0]
 skin_level = cv2.GaussianBlur(base * skin, (0, 0), 10 * K) / np.maximum(cv2.GaussianBlur(skin, (0, 0), 10 * K), 1e-3)
 dark = np.clip((skin_level - base - 4) / 12, 0, 1)
-hair = dark * cv2.GaussianBlur(low, (0, 0), 4 * K) * (1 - poly(LIPS_OUT, int(6 * K))) * (wsum > 0.1)
+# the moustache stays over the mouth: between the nose and the upper lip, the mouth corners' width (a small margin); the chin's beard
+# under the lower lip, as wide.  Elsewhere in the lower face (the cheeks beside the mouth: shadows, folds, a moustache's ends the
+# photos' blur spread) darker-than-skin pixels are brought back to the skin's level
+upper = U[[0, 37, 267, 39, 269]][:, 1].min()
+must = np.zeros((R, R), np.float32)
+mx0, mx1 = int(U[61, 0] - .06 * mw), int(U[291, 0] + .06 * mw)
+must[int(U[NOSE_BASE][:, 1].mean() + 1 * K):int(max(U[61, 1], U[291, 1], upper) + 2 * K), mx0:mx1] = 1
+must[int(U[17, 1]):, mx0:mx1] = 1
+must = cv2.GaussianBlur(must * low, (0, 0), 2.5 * K)
+hair = dark * must * (1 - poly(LIPS_OUT, int(6 * K))) * (wsum > 0.1)
 hair = cv2.GaussianBlur(hair, (0, 0), 1.2 * K)
+lift = cv2.GaussianBlur(low, (0, 0), 4 * K) * (1 - must) * (1 - cv2.GaussianBlur(poly(LIPS_OUT, int(1 * K)), (0, 0), 1.5 * K))
+skin_ab = cv2.GaussianBlur(photo_lab[..., 1:] * skin[..., None], (0, 0), 10 * K) / np.maximum(cv2.GaussianBlur(skin, (0, 0), 10 * K), 1e-3)[..., None]
+skin_lab = np.concatenate([(skin_level - 2)[..., None], skin_ab], -1)
+amt = cv2.GaussianBlur(lift * np.clip((skin_level - 2 - base) / 5, 0, 1), (0, 0), 1 * K)[..., None]
+photo_lab = photo_lab * (1 - amt) + skin_lab * amt
+base = photo_lab[..., 0]
+cv2.imwrite(os.path.join(W, 'dbg_must.png'), (cv2.resize(must, (512, 512)) * 255).astype(np.uint8))
 
 # ---- hair over the forehead (a fringe, curls): darker than the skin, above the brows -> EA's forehead kept there; the hair is a mesh ----
 fore = np.zeros((R, R), np.float32); fore[:int(U[BROW][:, 1].mean())] = 1

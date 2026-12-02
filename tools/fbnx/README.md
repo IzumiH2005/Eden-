@@ -164,7 +164,7 @@ Approche 2D, comme les facemakers « Photoshop » : la forme 3D d'EA et ses chev
 2. `facelm.py <face_landmarker.task> photo1 photo2 color_bc1.png` : 478 repères MediaPipe sur les photos **et** sur la texture dépliée du jeu.
 3. `facephoto.py <dossier> photo1 photo2` : warp par triangles (Delaunay sur les repères UV), fusion des photos (orientation, résolution),
    dé-éclairage en Lab (éclairage lent des photos remplacé par celui de la texture EA), reflets atténués ; paupières EA gardées
-   (les globes oculaires sont des maillages à part), narines et pores EA réinjectés ; poils du visage → specmask assombri. → `new_color.png`, `new_specmask.png`.
+   (les globes oculaires sont des maillages à part), narines et pores EA réinjectés ; poils du visage limités à la moustache (entre le nez et la lèvre, largeur des commissures) et au menton, le reste du bas du visage plus sombre que la peau (ombres, plis, moustache étalée par le flou des photos) ramené au ton de la peau ; poils → specmask assombri. → `new_color.png`, `new_specmask.png`.
 4. `facetex.py <analyse> <items.zip> <out.zip> --set face_<id>_0_0_color=new_color.png --set face_<id>_0_0_specmask=new_specmask.png --base <mod>.zip` :
    encode (etcpak, mips en lumière linéaire), swizzle, ajoute les chunks au cas commentaryfull et repointe les .toc (tables de chunks + bundles),
    en vérifiant que chaque enregistrement est encore celui du jeu. Sans copie du cas d'origine dans items.zip, il faut `--base` (le mod qu'on remplace).
@@ -189,9 +189,14 @@ wrap GPU d'une coiffure du jeu (le donneur) et on ne déplace que les sommets, m
 3. `hairswap.py <analyse> <items.zip> <out.zip> --donor <id> --target <id> --base <mod>.zip --scan scan.json --color R,G,B --preview p.png` :
    recalage du donneur sur le crâne (ICP affine + champ radial), cartes de barbe du donneur écrasées, épaisseur sculptée direction par
    direction jusqu'à la silhouette des photos, cartes avant glissées rigidement jusqu'à la frange (jamais à travers le front), LOD1
-   transféré, boîtes englobantes, textures recolorées ; écrit dans le bundle de tête du joueur (Patch et Data).
+   transféré, boîtes englobantes, textures recolorées ; écrit dans le bundle de tête du joueur (Patch et Data). Les mèches sont
+   coulées dans le MeshSet du joueur lui-même (mêmes nombres de sommets et de triangles, mêmes offsets, sommets en trop dupliqués,
+   triangles en trop dégénérés) : le ShaderBlockDepot du bundle (res 73312045) garde par section les paramètres de dessin
+   (!primitiveCount, !startIndex, offsets des flux) calculés pour son maillage d'origine ; un maillage d'autres tailles est dessiné
+   avec ces valeurs (UV lus au mauvais endroit : cheveux invisibles). Le LOD0 du donneur doit donc tenir dans celui de la cible ;
+   la cible garde son propre haircap.
 4. `hairview.py` : rendu de contrôle (peau de la tête de base, haircap, cartes texturées) sous 4 angles, et superposition aux photos.
 
 Premier cas : Yamal 2026 (cible 277643, donneur 262105 : 6120 sommets, 1476 cartes) : silhouette 9,1 → 2,7 mm RMS des photos,
-frange à 1,767 m mesurée sur le maillage pour 1,766 m sur les photos. Limites : le wrap reste celui du donneur (lié à la tête de base
+frange à 1,767 m mesurée sur le maillage pour 1,766 m sur les photos ; 6120/6697 sommets, 3234/5698 triangles. Limites : le wrap reste celui du donneur (lié à la tête de base
 commune, donc valable), la densité de mèches est celle du donneur, et le rendu en jeu n'est pas vérifiable ici.

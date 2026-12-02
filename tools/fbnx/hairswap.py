@@ -7,12 +7,17 @@ both MeshSets of the same shape (same LODs, same materials, only their vertex co
 BC3 atlas of strand cards) and _coeff (coverage in R).  Each is tied to the head by a GPU wrap (res f17ddabd
 <guid>_gpudeformsetting_wrap_(hair|haircap)_to_head_wrap[0][0][0]: a small header and 12 bytes per LOD0 vertex, against the base head
 every player shares), which moves it with the head's morphs.  So the hair of player D goes on player T's head as:
-  hair, haircap   D's MeshSets, renamed T's (name strings and hashes), their positions fitted to T's skull: an affine ICP of D's cap
-                  onto T's, then a radial field (per cap vertex, how far T's cap is along the direction from a point inside the skull)
-                  carried to every vertex; --fringe pulls the front-centre strands down over the forehead, keeping their distance to
-                  it (T's base head); bounding boxes follow
-  wraps           T's wrap res records point at D's wrap data where the game has it (same cas package), with D's size and meta: they
-                  are per vertex of D's mesh, and bind it to the shared base head
+  hair            D's strand cards poured into T's own MeshSet (refill): T's header, names, hashes, vertex and triangle counts and
+                  offsets kept byte for byte, D's vertex streams and triangles written in them (positions fitted to T's skull: an
+                  affine ICP of D's cap onto T's, then a radial field carried to every vertex), T's extra vertices copies of the
+                  first, its extra triangles degenerate; bounding boxes follow.  The counts must stay T's: the bundle's
+                  ShaderBlockDepot (res 73312045) holds per mesh section draw parameters (!primitiveCount, !startIndex, the vertex
+                  streams' offsets) computed for T's mesh, which this tool cannot rewrite; a mesh of other counts is drawn with T's
+                  (the UVs read at the wrong offsets: the cards land in the atlas' empty texels, nothing shows).  So the donor's LOD0
+                  must have no more vertices and triangles than T's; a LOD1 that has more loses its innermost cards / smallest
+                  triangles.  T keeps his own haircap (the scalp shell) and its wrap.
+  wrap            T's hair wrap record points at D's wrap data where the game has it (same cas package), with D's size and meta: one
+                  entry per vertex of D's LOD0, in D's order (kept), binding it to the shared base head
   hair textures   D's colour atlas, recoloured (--color: the median colour to reach, tips' highlights compressed), and D's coeff,
                   in T's chunks (same format, size and mips)
 --scan (hairscan.py's json, the haircut measured on photos) replaces --fringe/--sides/--volume: the donor's facial hair cards are
@@ -289,6 +294,82 @@ def rebuild(d, meta, name, new_pos):
     return bytes(h) + bytes(body), struct.pack("<IIQ", rel, rsz, len(body))
 
 
+def _fit_tris(tris, pos, n):
+    """at most n of the triangles: the collapsed ones (zero area: facial hair cards) dropped first, then whole cards, the innermost
+    (nearest the mesh's centre, under the others) first; when that would leave under 60 % (a few big sheets), the n largest"""
+    t = np.asarray(tris)
+    if len(t) <= n: return t, 0
+    a = np.linalg.norm(np.cross(pos[t[:, 1]] - pos[t[:, 0]], pos[t[:, 2]] - pos[t[:, 0]]), axis=1)
+    t = t[a > 1e-12]
+    if len(t) <= n: return t, 0
+    lab = cards(t, len(pos))[t[:, 0]]; k = lab.max() + 1
+    cen = np.stack([np.bincount(lab, pos[t[:, 0], i], k) for i in range(3)], 1) / np.bincount(lab, minlength=k)[:, None]
+    r = np.linalg.norm(cen - pos.mean(0), axis=1)
+    cnt = np.bincount(lab, minlength=k); drop, left = set(), len(t)
+    for c in np.argsort(r):
+        if left <= n: break
+        drop.add(int(c)); left -= cnt[c]
+    if left >= .6 * n: return t[~np.isin(lab, list(drop))], len(drop)
+    # a few big cards (a low LOD is one sheet): its n largest triangles instead
+    a = np.linalg.norm(np.cross(pos[t[:, 1]] - pos[t[:, 0]], pos[t[:, 2]] - pos[t[:, 0]]), axis=1)
+    return t[np.sort(np.argsort(-a)[:n])], 0
+
+
+def refill(t, d, new_pos):
+    """D's hair (MeshSet `d`, positions new_pos per LOD) poured into T's MeshSet `t`, byte for byte T's layout: its header (name,
+    hashes, materials), its vertex and triangle counts per LOD, so every offset is T's.  The game keeps per mesh section draw
+    parameters in the bundle's ShaderBlockDepot (res 73312045: !primitiveCount, !startIndex, the vertex streams' offsets), written
+    for T's mesh; a mesh of other counts is drawn with T's (the streams after the positions read at T's offsets: the strands' UVs
+    land in the atlas' empty texels, the cards are not drawn).  D's vertices keep their order (LOD0's are bound to the head by D's
+    wrap, one entry per vertex), T's extra vertices are copies of the first and its extra triangles degenerate (0, 0, 0).  A LOD with
+    more triangles than T's loses its innermost cards (LOD1 only: LOD0 must fit).  Returns (data, notes)."""
+    tl, dl = hairmesh.parse(t), hairmesh.parse(d)
+    if len(tl) != len(dl): raise ValueError("MeshSet: LOD counts differ")
+    out, notes, olds = bytearray(t), [], []
+    for i, (a, b, p) in enumerate(zip(tl, dl, new_pos)):
+        if len(a["sections"]) != 1 or len(b["sections"]) != 1 or a["sections"][0][0] or b["sections"][0][0]:
+            raise ValueError("MeshSet: one section from index 0 per LOD expected")
+        if a["decl"] != b["decl"]: raise ValueError(f"LOD{i}: vertex formats differ")
+        nt, nd, tt = a["nv"], b["nv"], a["sections"][0][1]
+        tris = b["tris"]
+        if i == 0 and (nd > nt or len(tris) > tt):
+            raise ValueError(f"LOD0: the donor's {nd} vertices / {len(tris)} triangles do not fit the target's {nt} / {tt}: another donor")
+        if nd > nt:   # a lower LOD: keep the vertices its kept cards use, renumbered (no wrap on it)
+            tris, dropped = _fit_tris(tris, p, tt)
+            used = np.unique(tris)
+            while len(used) > nt:
+                tris, dr = _fit_tris(tris, p, len(tris) - 1); dropped += dr; used = np.unique(tris)
+            remap = np.full(nd, -1); remap[used] = np.arange(len(used)); tris = remap[tris]; keep = used
+        else:
+            tris, dropped = _fit_tris(tris, p, tt); keep = np.arange(nd)
+        if dropped: notes.append(f"LOD{i}: {dropped} inner cards dropped to fit {tt} triangles")
+        elif len(tris) < len(b["tris"]): notes.append(f"LOD{i}: the {len(b['tris']) - len(tris)} smallest triangles dropped to fit {tt}")
+        base, o = a["hsize"] + a["doff"], 0
+        for u, f in a["decl"]:
+            sz = hairmesh.SIZES[f]
+            src = np.frombuffer(p.astype("<f4").tobytes() if u == 1 else b["streams"][u][1], np.uint8).reshape(nd, sz)[keep]
+            src = np.concatenate([src, np.repeat(src[:1], nt - len(src), 0)])
+            out[base + o:base + o + sz * nt] = src.tobytes(); o += sz * nt
+        if (o + 15) & ~15 != (a["vb"] + 15) & ~15 or not 0 <= a["ib"] - 6 * tt < 4: raise ValueError(f"LOD{i}: buffer sizes")
+        idx = np.zeros((tt, 3), "<u2"); idx[:len(tris)] = tris
+        ib = base + ((a["vb"] + 15) & ~15); out[ib:ib + 6 * tt] = idx.tobytes()
+        notes.append(f"LOD{i}: {len(keep)} of {nt} vertices, {len(tris)} of {tt} triangles")
+        olds.append(hairmesh.positions(a)); new_pos[i] = p[keep]
+    # bounding boxes, as in rebuild
+    rel = hairmesh.header_size(t)
+    ob, ou = _boxes(olds); nb, nu = _boxes(new_pos)
+    swap = {}
+    for (x, y), (c, e) in zip(ob, nb): swap[struct.pack("<3f", *x)] = c; swap[struct.pack("<3f", *y)] = e
+    swap[struct.pack("<3f", *ou[0])] = nu[0]; swap[struct.pack("<3f", *ou[1])] = nu[1]
+    n = 0
+    for o in range(0x10, rel - 12, 4):
+        k = bytes(out[o:o + 12])
+        if k in swap: struct.pack_into("<3f", out, o, *swap[k]); n += 1
+    if n < 2 * len(tl) + 2: raise ValueError(f"MeshSet: {n} bounding box corners found")
+    if len(out) != len(t): raise ValueError("MeshSet: size changed")
+    return bytes(out), notes
+
+
 # --- colour ----------------------------------------------------------------------------------------------------------------------
 
 def recolour(rgba, color, knee=45.0):
@@ -448,11 +529,15 @@ def main():
 
     if a.save_pos: np.save(a.save_pos, hair_new[0])
     tname = {k: _fullname(res[(T, f"{k}_mesh")]) for k in ("hair", "haircap")}
-    new_res = {}
-    for k, pos in (("hair", hair_new), ("haircap", cap_new)):
-        d, meta = rebuild(res[(D, f"{k}_mesh")], dmeta[k], tname[k], pos)
-        new_res[tname[k].lower()] = (d, meta)
-        report.append(f"{k}_{T}_0_0_mesh: {D}'s ({', '.join(str(l['nv']) for l in mesh[(D, k + '_mesh')])} vertices), {len(d)} bytes")
+    # the hair poured into T's own MeshSet (its ShaderBlockDepot's draw parameters stay right); T keeps his haircap and its wrap
+    man_t = manifest(*tb[0])[1]
+    tmeta = {"hair": next(r["meta"] for r in man_t.res if r["name"].lower() == tname["hair"].lower())}
+    try: d, notes = refill(res[(T, "hair_mesh")], res[(D, "hair_mesh")], hair_new)
+    except ValueError as e: raise SystemExit(f"hair: {e}")
+    new_res = {tname["hair"].lower(): (d, tmeta["hair"])}
+    report.append(f"hair_{T}_0_0_mesh: {D}'s strands in {T}'s MeshSet ({'; '.join(notes)}), {len(d)} bytes")
+    report.append(f"haircap_{T}_0_0_mesh: {T}'s own")
+    cap_new = [capt]
 
     # textures
     tex = read_rgba(z, hn[D]["hair_color"])
@@ -479,7 +564,7 @@ def main():
                 off, st = stored[n]; items[1 + ne + i] = (CAS_ID, off, st, items[1 + ne + i][3]); hit.add(n)
                 continue
             m = re.search(r"_gpudeformsetting_wrap_(hair|haircap)_to_head_wrap\[0\]\[0\]\[0\]$", r["name"])
-            if m and r["type"] == WRAP:
+            if m and r["type"] == WRAP and m.group(1) == "hair":
                 dr, it = dwrap[m.group(1)]
                 r["size"], r["meta"], r["sha1"] = dr["size"], dr["meta"], dr["sha1"]
                 items[1 + ne + i] = (it[0], it[1], it[2], items[1 + ne + i][3]); hit.add(m.group(1) + " wrap")
@@ -487,10 +572,10 @@ def main():
             if c["id"] in new_chunk:
                 if c["id"] not in chunk_new: chunk_new[c["id"]] = put(fbblocks.encode_stored(new_chunk[c["id"]]))
                 k = 1 + ne + nr + j; items[k] = (CAS_ID, *chunk_new[c["id"]], items[k][3]); hit.add(c["id"])
-        if len(hit) != 6: raise SystemExit(f"{t} {bi}: {len(hit)} of the 6 items found ({sorted(hit)})")
+        if len(hit) != 4: raise SystemExit(f"{t} {bi}: {len(hit)} of the 4 items found ({sorted(hit)})")
         mo, ms = put(man.build()); items[0] = (CAS_ID, mo, ms, items[0][3])
         tocs[t] = fbtoc.replace_block(toc(t), bi, items)
-        report.append(f"{t} bundle {bi}: hair, haircap, their wraps ({D}'s), hair textures")
+        report.append(f"{t} bundle {bi}: hair, its wrap ({D}'s), hair textures")
     # the superbundles' chunk tables
     for dp, _, fs in os.walk(rd):
         for fn in fs:
@@ -515,7 +600,7 @@ def main():
     if a.preview:
         from PIL import Image
         import hairview
-        hl, cl = mesh[(D, "hair_mesh")][0], mesh[(D, "haircap_mesh")][0]
+        hl, cl = mesh[(D, "hair_mesh")][0], mesh[(T, "haircap_mesh")][0]
         args = (hair_new[0], hl["tris"], hairmesh.uvs(hl), _with_cov(z, hn[D], tex), cap_new[0], cl["tris"], np.asarray(head, np.float64))
         img = hairview.render(*args)
         if a.scan and scan.get("paths"):
