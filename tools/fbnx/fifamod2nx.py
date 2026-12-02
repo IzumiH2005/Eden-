@@ -25,10 +25,9 @@ bundles, legacy files (chunkfiles: xml, .big) other than those --legacy picks.
   --legacy REGEX:  (with --kit) the mod's legacy files (chunkfiles) whose name matches, e.g. 'data/avatar/' (the edit screens' JSON): each
                    one that has a chunk of its own in a collector manifest the kit holds (legacy/chunk/<guid>.bin) is written as that
                    chunk, and the manifest's entry gets the new sizes; files sharing a chunk with others are reported, not converted.
-                   These chunks go in another cas (--legacy-cas): the game reads the collectors at boot, before it mounts the
-                   commentary install chunk of CAS (its cas lookup then finds nothing: a crash). A language chunk of installpackage_00
-                   is mounted before it; its own two loc chunks are only read for that language (Traditional Chinese by default):
-                   the file's first --legacy-cas-size bytes are kept from --base when it has the file, zeros otherwise
+                   These chunks go in another cas (--legacy-cas): the game reads the collectors at boot, when only installpackage_00's
+                   cas files are mounted (not the commentary chunk of CAS, nor its language chunks: its cas lookup then finds nothing,
+                   a crash). By default a new Patch/.../installpackage_00/cas_03.cas, added to Patch/layout.toc's cas list
 """
 import argparse, io, os, re, struct, sys, zipfile
 
@@ -227,7 +226,48 @@ class KitSource:
 
 
 CROWD_TYPE = bytes.fromhex("1407020d")
-LEGACY_CAS = "Data/NX/superbundlelayout/installpackage_00/tw/cas_01.cas"   # 4 KiB, Traditional Chinese loc (install chunk 873d02ad)
+LEGACY_CAS = "Patch/NX/superbundlelayout/installpackage_00/cas_03.cas"   # a new cas of the boot install chunk (Patch has cas_01, cas_02)
+
+
+def _leb_enc(v):
+    out = bytearray()
+    while True:
+        b = v & 0x7F; v >>= 7
+        if v: out.append(b | 0x80)
+        else: out.append(b); return bytes(out)
+
+
+def layout_cas_files(d, add=None):
+    """the cas files a layout.toc registers (layeredInstallChunkFiles: {u16 cas number, u32 install chunk persistentIndex, u16 1 =
+    Patch}), the ones the game mounts with their install chunk; with add=(number, persistentIndex, patch): the toc with it added
+    (the DbObject's enclosing lengths fixed)"""
+    import fbnx
+    stack = []
+    def walk(p):
+        t = d[p]; q = p + 1; name = None
+        if not t & 0x80:
+            e = d.index(b"\0", q); name = d[q:e].decode(errors="replace"); q = e + 1
+        k = t & 0x1F
+        if k in (1, 2):
+            n, q2 = fbnx._leb(d, q); end = q2 + n; stack.append((q, q2 - q, n))
+            while q2 < end and d[q2]:
+                r, q2 = walk(q2)
+                if r: return r, q2
+            stack.pop(); return None, end
+        if k == 19 and name == "layeredInstallChunkFiles":
+            n, q2 = fbnx._leb(d, q); return (q, q2 - q, n), q2 + n
+        return None, fbnx.dbobject(d, p)[1]
+    f, _ = walk(fbnx.TOC_BODY)
+    if f is None: raise SystemExit("layout.toc: no layeredInstallChunkFiles")
+    lp, ll, n = f; body = bytes(d[lp + ll:lp + ll + n])
+    files = [struct.unpack_from("<HIH", body, i) for i in range(0, n, 8)]
+    if add is None: return files
+    if add in files: return bytes(d)
+    out = bytearray(d); new = body + struct.pack("<HIH", *add)
+    rep = _leb_enc(len(new)) + new; out[lp:lp + ll + n] = rep; delta = len(rep) - (ll + n)
+    for ap, al, an in reversed(stack):   # inner first: an outer length sits before, untouched by the inner splices
+        enc = _leb_enc(an + delta); out[ap:ap + al] = enc; delta += len(enc) - al
+    return bytes(out)
 
 
 def cas_id_of(path, layout):
@@ -265,7 +305,7 @@ def main():
     ap.add_argument("--tocs", default="Patch,Data")
     ap.add_argument("--legacy", help="(with --kit) regex: the mod's legacy files to convert (their own chunk in a collector manifest)")
     ap.add_argument("--legacy-cas", default=LEGACY_CAS, help="the cas file the legacy chunks go in (mounted before the boot collectors)")
-    ap.add_argument("--legacy-cas-size", type=int, default=4096, help="its size in the game (kept, zeros when --base lacks the file)")
+    ap.add_argument("--legacy-cas-size", type=int, default=0, help="its size in the game when it is one (kept, zeros when --base lacks the file); 0: a new file, registered in <Data|Patch>/layout.toc")
     ap.add_argument("--set", action="append", default=[], metavar="EBX@OFF=VAL[,OFF=VAL...]",
                     help="write float32 VAL at payload offset OFF (hex or decimal) of the game's own ebx EBX; repeatable, "
                          "applied after the mods (the ebx keeps its size)")
@@ -412,7 +452,13 @@ def main():
     # the legacy chunks (read at boot) in their own cas, the rest in CAS
     lcas, lid, extra = None, None, {}
     if legacy_ids:
-        lid = cas_id_of(a.legacy_cas, src.toc("Data/layout.toc"))
+        top = a.legacy_cas.split("/")[0]; lay = toc(f"{top}/layout.toc")
+        lid = cas_id_of(a.legacy_cas, lay)
+        reg = (struct.unpack(">H", lid[6:8])[0], struct.unpack(">I", lid[2:6])[0], lid[1])
+        if reg not in layout_cas_files(lay):
+            if a.legacy_cas_size: raise SystemExit(f"{a.legacy_cas}: not registered in {top}/layout.toc")
+            tocs[f"{top}/layout.toc"] = layout_cas_files(lay, reg)
+            report.append(("--legacy", "layout", f"{top}/layout.toc", f"{a.legacy_cas} enregistré"))
         lcas = bytearray(base.read(root + a.legacy_cas)[:a.legacy_cas_size]) if base and root + a.legacy_cas in base.namelist() else bytearray()
         lcas.extend(bytes(a.legacy_cas_size - len(lcas)))
     placed, cas_of = {}, {}
