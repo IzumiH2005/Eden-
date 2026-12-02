@@ -51,6 +51,10 @@ n'a publié aucune version après la v1.9.0 : Nova part toujours de la dernière
 de 26 à 35 % d'instructions en moins par dessin dans le pilote, mesuré sur PC. Les commandes écrites pour le GPU
 sont identiques octet pour octet à celles de la v13.
 
+**v15** compile les pipelines plus vite, avec un résultat identique (section 0 nonies) : environ 3,5 à 4 % de temps
+de compilation en moins sur 156 pipelines du corpus FC 27, mesuré sur PC. Le code GPU produit est le même, octet
+pour octet.
+
 ## 0. Corrections de rendu (actives par défaut)
 
 | Défaut | Ce qu'on voit | Réglage |
@@ -516,6 +520,39 @@ adb shell setprop debug.radv_xclipse_epimemo 0    # sans la mémoire des épilog
 Les autres changements n'ont pas d'option : ils font les mêmes calculs que le code d'origine, dans un autre
 ordre ou une seule fois.
 
+## 0 nonies. Compilation des pipelines plus courte, même résultat (actif par défaut, v15)
+
+Quand un jeu demande un nouveau pipeline, le pilote compile ses shaders pendant la partie : c'est la source
+principale des saccades. Le profil de cette compilation est plat : aucune fonction ne prend plus de 6 % du
+temps. Il n'existe donc pas d'astuce unique qui la rende deux fois plus rapide. La v15 retire des calculs dont on
+peut prouver qu'ils ne changent rien :
+
+- **Passes sans effet détectées d'avance.** Deux passes NIR (propagation des copies, suppression des écritures
+  mortes) parcourent tout le shader pour souvent ne rien trouver. Un test rapide prouve qu'il n'y a rien à faire :
+  une écriture ne peut être remplacée ou supprimée que si le chemin d'accès d'une autre opération commence par le
+  sien. En cas de doute, la passe complète tourne.
+- **Cache de classes flottantes invalidé au plus juste.** Après chaque simplification algébrique, le pilote
+  vidait tout le cache de l'analyse « ce nombre est-il positif, entier, fini… ». La classe d'une valeur ne dépend
+  que de ses sources. Seuls les utilisateurs de la valeur remplacée, et leurs propres utilisateurs, sont donc
+  oubliés. Le résultat est le même qu'avec un cache vidé.
+- **Table de l'élimination des sous-expressions communes dimensionnée dès le départ**, au lieu d'être agrandie
+  plusieurs fois.
+
+**Vérifications.** Sur les 156 pipelines du corpus, les hashes et les statistiques ACO sont identiques. Les
+6166 tests NIR passent. Le test rapide a été comparé à la passe complète sur 100 000 shaders aléatoires : il n'a
+jamais conclu « rien à faire » quand la passe faisait quelque chose. Le cache partiel a été comparé à un cache
+recalculé de zéro après chacun des 62 000 remplacements du corpus, soit environ 12,3 millions d'entrées : toutes
+étaient identiques.
+
+| Corpus, 156 pipelines (PC, moyenne de 3) | v14 | v15 |
+|---|---|---|
+| Temps total de compilation | ≈ 844 ms | **813 ms (≈ −3,7 %)** |
+
+Pour un pipeline d'environ 15 ms sur PC, cela fait environ 0,5 ms de moins par compilation. Les saccades sont un
+peu plus courtes, mais elles ne disparaissent pas. Ce changement ne corrige aucun défaut graphique : le code
+produit est exactement le même. **Pas encore testé sur le téléphone.** Il n'y a pas d'option pour le désactiver,
+parce que le résultat est identique.
+
 ## 1. Mesurer d'abord : qui limite les FPS ?
 
 Un pilote ne peut accélérer que le travail du GPU. Si l'émulateur attend le **processeur**
@@ -667,6 +704,7 @@ que les autres leviers sont déjà utilisés, ou hors de portée d'un pilote Vul
 | Attentes du pipeline vectoriel | insérées sans chercher à les éviter | registres et ordre choisis pour les éviter, `debug.radv_xclipse_hazard_aware`, actif (section 0 septies, v13) |
 | Cubemaps précalculées sur un NaN | face au hasard, code différent à chaque compilation | face calculée comme le GPU (section 0 septies, v13) |
 | Travail processeur par dessin | — | −26 à −35 % d'instructions, mêmes commandes GPU ; `debug.radv_xclipse_mapfast` 0 et `debug.radv_xclipse_epimemo` 0 pour comparer (section 0 octies, v14) |
+| Compilation des pipelines | — | ≈ −3,7 % de temps, même code GPU (section 0 nonies, v15) |
 
 La compilation seule réduit le coût CPU du pilote (enregistrement des commandes, compilation
 des shaders par ACO, donc un peu moins de saccades) : quelques pourcents du temps passé dans le

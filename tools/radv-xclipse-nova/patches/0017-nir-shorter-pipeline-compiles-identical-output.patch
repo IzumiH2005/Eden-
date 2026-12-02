@@ -1,0 +1,597 @@
+From 7259ecf57881c66c2e6b660b1c79d95854eeb853 Mon Sep 17 00:00:00 2001
+From: nova <nova@localhost>
+Date: Wed, 2 Dec 2026 01:32:05 +0000
+Subject: [PATCH] nir: shorter pipeline compiles, identical output
+
+- opt_cse: size the instruction set from the live instruction count
+  instead of growing it by rehashing.
+- opt_copy_prop_vars: exact early-out when no load/copy can be
+  forwarded (prefix order on deref paths, hashed; any doubt falls
+  back to the full pass).
+- opt_dead_write_vars: exact early-out when no store in a block can
+  be shadowed by a later one, no self copy and no shared write.
+- range analysis: after an algebraic rewrite, invalidate only the
+  forward cone of the replaced value in the fp_class cache instead
+  of the whole cache (the cache is a pure function of the SSA DAG,
+  so the result is the same as a full invalidation).
+
+Same ACO output on 156 pipelines (hashes and statistics identical),
+nir_tests pass.
+---
+ src/compiler/nir/nir_opt_copy_prop_vars.c  | 207 +++++++++++++++++++++
+ src/compiler/nir/nir_opt_cse.c             |  13 +-
+ src/compiler/nir/nir_opt_dead_write_vars.c | 177 ++++++++++++++++++
+ src/compiler/nir/nir_range_analysis.c      |  71 +++++++
+ src/compiler/nir/nir_range_analysis.h      |   1 +
+ src/compiler/nir/nir_search.c              |   6 +-
+ 6 files changed, 473 insertions(+), 2 deletions(-)
+
+diff --git a/src/compiler/nir/nir_opt_copy_prop_vars.c b/src/compiler/nir/nir_opt_copy_prop_vars.c
+index 9cda7f1..fae12ba 100644
+--- a/src/compiler/nir/nir_opt_copy_prop_vars.c
++++ b/src/compiler/nir/nir_opt_copy_prop_vars.c
+@@ -1594,11 +1594,218 @@ copy_prop_vars_cf_node(struct copy_prop_var_state *state,
+    }
+ }
+ 
++/* Exact early-out.
++ *
++ * Every rewrite done by this pass (state->progress) comes from one of:
++ *
++ *  (a) a load_deref/store_deref through a constant, out-of-range index
++ *      into a vector;
++ *  (b) a copy_deref;
++ *  (c) lookup_entry_for_deref() returning an entry, i.e. an earlier
++ *      load_deref/store_deref created an entry whose destination D
++ *      satisfies compare(D, Q) & (equal | a_contains_b) for the deref Q of
++ *      the current load_deref/store_deref.
++ *
++ * Entries are only created by load_deref/store_deref/copy_deref, with D
++ * being the accessed deref or, for a constant index into a vector, its
++ * parent.  nir_compare_deref_paths() only sets the equal or a_contains_b
++ * bits when the path of D is, element by element, a prefix of the path of
++ * Q, with elements matching as follows: same variable or same cast
++ * instruction for the root, same member index for a struct, same constant
++ * value or same SSA index for an array, same instruction for a cast or a
++ * ptr_as_array.  So if no access has a proper or improper prefix of its
++ * path equal to the D of another access, no lookup can return an entry,
++ * the IR is never modified and the pass is a no-op.  We check this on
++ * hashed paths: a hash collision only makes us run the full pass.
++ */
++struct cpv_access {
++   uint32_t first; /* index of the hash of the root in the hash array */
++   uint8_t len;    /* number of path elements of Q */
++   uint8_t dlen;   /* number of path elements of D: len or len - 1 */
++};
++
++static inline uint64_t
++cpv_mix(uint64_t h, uint64_t v)
++{
++   h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
++   h *= 0xff51afd7ed558ccdull;
++   return h ^ (h >> 32);
++}
++
++/* Appends the prefix hashes of the path of deref.  Returns false if the
++ * path cannot be keyed (wildcard or very deep path).
++ */
++static bool
++cpv_hash_path(nir_deref_instr *deref, struct util_dynarray *hashes,
++              uint8_t *len)
++{
++   nir_deref_instr *path[32];
++   unsigned n = 0;
++
++   /* Same walk as nir_deref_path_init(). */
++   for (nir_deref_instr *d = deref; d; d = nir_deref_instr_parent(d)) {
++      if (d->deref_type == nir_deref_type_cast && nir_deref_cast_is_trivial(d))
++         continue;
++      if (n == ARRAY_SIZE(path))
++         return false;
++      path[n++] = d;
++   }
++
++   uint64_t h = 0;
++   for (unsigned i = n; i-- > 0;) {
++      nir_deref_instr *d = path[i];
++      h = cpv_mix(h, d->deref_type);
++      switch (d->deref_type) {
++      case nir_deref_type_var:
++         h = cpv_mix(h, (uintptr_t)d->var);
++         break;
++      case nir_deref_type_struct:
++         h = cpv_mix(h, d->strct.index);
++         break;
++      case nir_deref_type_array:
++         if (nir_src_is_const(d->arr.index))
++            h = cpv_mix(h, nir_src_as_uint(d->arr.index));
++         else
++            h = cpv_mix(h ^ 1, (uintptr_t)d->arr.index.ssa);
++         break;
++      case nir_deref_type_cast:
++      case nir_deref_type_ptr_as_array:
++         h = cpv_mix(h, (uintptr_t)d);
++         break;
++      default:
++         return false;
++      }
++      util_dynarray_append(hashes, h);
++   }
++
++   *len = n;
++   return n > 0;
++}
++
++/* Returns true if nir_copy_prop_vars_impl() is guaranteed to make no
++ * progress on impl.
++ */
++static bool
++cpv_cannot_progress(nir_function_impl *impl, void *mem_ctx)
++{
++   struct util_dynarray accesses, hashes;
++   util_dynarray_init(&accesses, mem_ctx);
++   util_dynarray_init(&hashes, mem_ctx);
++
++   const nir_variable_mode ignore =
++      nir_var_read_only_modes & ~nir_var_vec_indexable_modes;
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++
++         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++         nir_deref_and_path q = { NULL, NULL };
++
++         switch (intrin->intrinsic) {
++         case nir_intrinsic_copy_deref:
++            return false;
++
++         case nir_intrinsic_load_deref:
++            /* Same early exits as copy_prop_vars_block(). */
++            if (nir_intrinsic_access(intrin) & ACCESS_VOLATILE)
++               continue;
++            q.instr = nir_src_as_deref(intrin->src[0]);
++            if (nir_deref_mode_must_be(q.instr, ignore))
++               continue;
++            break;
++
++         case nir_intrinsic_store_deref:
++            q.instr = nir_src_as_deref(intrin->src[0]);
++            break;
++
++         default:
++            continue;
++         }
++
++         while (q.instr->deref_type == nir_deref_type_cast &&
++                nir_deref_instr_parent(q.instr) &&
++                nir_deref_cast_is_trivial(q.instr))
++            q.instr = nir_deref_instr_parent(q.instr);
++
++         bool vec_parent = false;
++         if (is_array_deref_of_vector(&q) &&
++             nir_src_is_const(q.instr->arr.index)) {
++            nir_deref_instr *parent = nir_deref_instr_parent(q.instr);
++            if (nir_src_as_uint(q.instr->arr.index) >=
++                glsl_get_vector_elements(parent->type))
++               return false; /* case (a) */
++            vec_parent = true;
++         }
++
++         /* A volatile store only kills entries; it creates none and does no
++          * lookup.
++          */
++         if (intrin->intrinsic == nir_intrinsic_store_deref &&
++             (nir_intrinsic_access(intrin) & ACCESS_VOLATILE))
++            continue;
++
++         struct cpv_access a = {
++            .first = util_dynarray_num_elements(&hashes, uint64_t),
++         };
++         if (!cpv_hash_path(q.instr, &hashes, &a.len))
++            return false;
++         a.dlen = a.len - (vec_parent ? 1 : 0);
++         if (a.dlen == 0)
++            return false;
++         util_dynarray_append(&accesses, a);
++      }
++   }
++
++   unsigned num = util_dynarray_num_elements(&accesses, struct cpv_access);
++   if (num < 2)
++      return true;
++
++   /* Open-addressing table of D hashes -> owning access. */
++   unsigned size = 4;
++   while (size < num * 2)
++      size *= 2;
++   uint64_t *keys = rzalloc_array(mem_ctx, uint64_t, size);
++   uint32_t *owner = ralloc_array(mem_ctx, uint32_t, size);
++   const uint64_t *h = util_dynarray_begin(&hashes);
++   const struct cpv_access *acc = util_dynarray_begin(&accesses);
++
++   for (unsigned i = 0; i < num; i++) {
++      uint64_t k = h[acc[i].first + acc[i].dlen - 1] | 1;
++      unsigned s = k & (size - 1);
++      while (keys[s] && keys[s] != k)
++         s = (s + 1) & (size - 1);
++      if (keys[s])
++         return false; /* same D (or a collision) for two accesses */
++      keys[s] = k;
++      owner[s] = i;
++   }
++
++   for (unsigned j = 0; j < num; j++) {
++      for (unsigned l = 0; l < acc[j].len; l++) {
++         uint64_t k = h[acc[j].first + l] | 1;
++         unsigned s = k & (size - 1);
++         while (keys[s] && keys[s] != k)
++            s = (s + 1) & (size - 1);
++         if (keys[s] && owner[s] != j)
++            return false;
++      }
++   }
++
++   return true;
++}
++
+ static bool
+ nir_copy_prop_vars_impl(nir_function_impl *impl)
+ {
+    void *mem_ctx = ralloc_context(NULL);
+ 
++   if (!debug && cpv_cannot_progress(impl, mem_ctx)) {
++      ralloc_free(mem_ctx);
++      return nir_no_progress(impl);
++   }
++
+    if (debug) {
+       nir_metadata_require(impl, nir_metadata_block_index);
+       printf("## nir_copy_prop_vars_impl for %s\n", impl->function->name);
+diff --git a/src/compiler/nir/nir_opt_cse.c b/src/compiler/nir/nir_opt_cse.c
+index 7262337..ec2d66a 100644
+--- a/src/compiler/nir/nir_opt_cse.c
++++ b/src/compiler/nir/nir_opt_cse.c
+@@ -167,7 +167,18 @@ nir_opt_cse_impl(nir_function_impl *impl)
+    struct set instr_set;
+    nir_instr_set_init(&instr_set, NULL);
+ 
+-   _mesa_set_resize(&instr_set, impl->ssa_alloc);
++   /* Size the set from the number of live instructions, not from
++    * impl->ssa_alloc: ssa_alloc only ever grows while the optimisation
++    * loop runs (it is typically several times the live instruction count),
++    * so sizing by it zero-fills a mostly unused table on every call.
++    * The set holds at most one entry per instruction and is only used
++    * for lookups (never iterated), so its capacity cannot change the
++    * result; it still grows on demand.
++    */
++   unsigned num_instrs = 0;
++   nir_foreach_block(block, impl)
++      num_instrs += exec_list_length(&block->instr_list);
++   _mesa_set_resize(&instr_set, num_instrs);
+ 
+    struct set per_block_set = { 0 };
+ 
+diff --git a/src/compiler/nir/nir_opt_dead_write_vars.c b/src/compiler/nir/nir_opt_dead_write_vars.c
+index a812bf8..0e552bc 100644
+--- a/src/compiler/nir/nir_opt_dead_write_vars.c
++++ b/src/compiler/nir/nir_opt_dead_write_vars.c
+@@ -26,6 +26,8 @@
+ #include "nir_deref.h"
+ 
+ #include "util/u_dynarray.h"
++#include <stdlib.h>
++#include <string.h>
+ 
+ /**
+  * Elimination of dead writes based on derefs.
+@@ -325,12 +327,187 @@ remove_dead_write_vars_local(nir_shader *shader, nir_block *block,
+    return progress;
+ }
+ 
++/* Exact early-out.
++ *
++ * Writes are only removed (1) for a self copy_deref, (2) by
++ * update_unused_writes() when a later non-volatile write W2 in the same
++ * block has nir_compare_derefs(W2.dst, W1.dst) & a_contains_b for an earlier
++ * non-volatile write W1 (the barrier path only removes entries whose mask was
++ * already cleared that way), or (3) at the end of the program for writes to
++ * shared memory.  nir_compare_deref_paths() only sets a_contains_b if the
++ * path of W2 is an element-wise prefix of the path of W1, where elements are
++ * keyed by variable / cast instruction (root), member index (struct),
++ * constant value or SSA def (array) and instruction (non-root cast and
++ * ptr_as_array); wildcards are not keyed.  Reads and barriers can only drop
++ * candidates, so ignoring them is conservative.  If no block has such a
++ * pair, the pass cannot change the IR.  Paths are compared through hashes: a
++ * collision only makes us run the full pass.
++ */
++static inline uint64_t
++dwv_mix(uint64_t h, uint64_t v)
++{
++   h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
++   h *= 0xff51afd7ed558ccdull;
++   return h ^ (h >> 32);
++}
++
++static bool
++dwv_hash_path(nir_deref_instr *deref, struct util_dynarray *hashes,
++              unsigned *len)
++{
++   nir_deref_instr *path[32];
++   unsigned n = 0;
++
++   /* Same walk as nir_deref_path_init(). */
++   for (nir_deref_instr *d = deref; d; d = nir_deref_instr_parent(d)) {
++      if (d->deref_type == nir_deref_type_cast && nir_deref_cast_is_trivial(d))
++         continue;
++      if (n == ARRAY_SIZE(path))
++         return false;
++      path[n++] = d;
++   }
++
++   uint64_t h = 0;
++   for (unsigned i = n; i-- > 0;) {
++      nir_deref_instr *d = path[i];
++      h = dwv_mix(h, d->deref_type);
++      switch (d->deref_type) {
++      case nir_deref_type_var:
++         h = dwv_mix(h, (uintptr_t)d->var);
++         break;
++      case nir_deref_type_struct:
++         h = dwv_mix(h, d->strct.index);
++         break;
++      case nir_deref_type_array:
++         if (nir_src_is_const(d->arr.index))
++            h = dwv_mix(h, nir_src_as_uint(d->arr.index));
++         else
++            h = dwv_mix(h ^ 1, (uintptr_t)d->arr.index.ssa);
++         break;
++      case nir_deref_type_cast:
++      case nir_deref_type_ptr_as_array:
++         h = dwv_mix(h, (uintptr_t)d);
++         break;
++      default:
++         return false;
++      }
++      util_dynarray_append(hashes, h | 1);
++   }
++
++   *len = n;
++   return n > 0;
++}
++
++static bool
++dwv_block_cannot_progress(const uint64_t *h, const uint32_t *first,
++                          unsigned num, uint64_t **table, unsigned *table_size)
++{
++   unsigned total = first[num];
++   unsigned size = 16;
++   while (size < total * 2)
++      size *= 2;
++   if (size > *table_size) {
++      free(*table);
++      *table = malloc(size * sizeof(uint64_t));
++      *table_size = size;
++      if (!*table) {
++         *table_size = 0;
++         return false;
++      }
++   }
++   uint64_t *keys = *table;
++   memset(keys, 0, size * sizeof(uint64_t));
++
++   for (unsigned j = 0; j < num; j++) {
++      /* Is the full path of write j a prefix of an earlier write's path? */
++      uint64_t k = h[first[j + 1] - 1];
++      unsigned s = k & (size - 1);
++      while (keys[s] && keys[s] != k)
++         s = (s + 1) & (size - 1);
++      if (keys[s])
++         return false;
++
++      for (unsigned l = first[j]; l < first[j + 1]; l++) {
++         k = h[l];
++         s = k & (size - 1);
++         while (keys[s] && keys[s] != k)
++            s = (s + 1) & (size - 1);
++         keys[s] = k;
++      }
++   }
++   return true;
++}
++
++static bool
++dwv_cannot_progress(nir_function_impl *impl)
++{
++   struct util_dynarray hashes, firsts;
++   util_dynarray_init(&hashes, NULL);
++   util_dynarray_init(&firsts, NULL);
++   uint64_t *table = NULL;
++   unsigned table_size = 0;
++   bool ok = true;
++
++   nir_foreach_block(block, impl) {
++      util_dynarray_clear(&hashes);
++      util_dynarray_clear(&firsts);
++
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++         if (intrin->intrinsic == nir_intrinsic_copy_deref) {
++            ok = false;
++            goto done;
++         }
++         if (intrin->intrinsic != nir_intrinsic_store_deref)
++            continue;
++
++         nir_deref_instr *dst = nir_src_as_deref(intrin->src[0]);
++         if (nir_deref_mode_may_be(dst, nir_var_mem_shared)) {
++            ok = false;
++            goto done;
++         }
++         if (nir_intrinsic_access(intrin) & ACCESS_VOLATILE)
++            continue;
++
++         uint32_t first = util_dynarray_num_elements(&hashes, uint64_t);
++         unsigned len;
++         if (!dwv_hash_path(dst, &hashes, &len)) {
++            ok = false;
++            goto done;
++         }
++         util_dynarray_append(&firsts, first);
++      }
++
++      unsigned num = util_dynarray_num_elements(&firsts, uint32_t);
++      if (num < 2)
++         continue;
++      util_dynarray_append(&firsts, (uint32_t)util_dynarray_num_elements(&hashes, uint64_t));
++      if (!dwv_block_cannot_progress(util_dynarray_begin(&hashes),
++                                     util_dynarray_begin(&firsts), num,
++                                     &table, &table_size)) {
++         ok = false;
++         goto done;
++      }
++   }
++
++done:
++   free(table);
++   util_dynarray_fini(&hashes);
++   util_dynarray_fini(&firsts);
++   return ok;
++}
++
+ static bool
+ remove_dead_write_vars_impl(nir_shader *shader, nir_function_impl *impl,
+                             struct util_dynarray *unused_writes)
+ {
+    bool progress = false;
+ 
++   if (dwv_cannot_progress(impl))
++      return nir_no_progress(impl);
++
+    nir_metadata_require(impl, nir_metadata_block_index);
+ 
+    nir_foreach_block(block, impl)
+diff --git a/src/compiler/nir/nir_range_analysis.c b/src/compiler/nir/nir_range_analysis.c
+index c010711..0220741 100644
+--- a/src/compiler/nir/nir_range_analysis.c
++++ b/src/compiler/nir/nir_range_analysis.c
+@@ -1462,6 +1462,77 @@ nir_invalidate_fp_analysis_state(nir_fp_analysis_state *state)
+    state->max = -1;
+ }
+ 
++/* Make room for SSA values created since the state was (re)sized, keeping
++ * the cached entries.
++ */
++static void
++fp_analysis_state_grow(nir_fp_analysis_state *state)
++{
++   if (state->impl->ssa_alloc <= state->size)
++      return;
++
++   uint32_t size = state->impl->ssa_alloc + state->impl->ssa_alloc / 4u;
++   uint16_t *arr = realloc(state->arr, size * sizeof(uint16_t));
++   BITSET_WORD *bitset = realloc(state->bitset, BITSET_BYTES(size));
++   if (!arr || !bitset) {
++      /* Fall back to a fresh, empty state. */
++      free(arr ? arr : state->arr);
++      free(bitset ? bitset : state->bitset);
++      state->size = size;
++      state->arr = malloc(size * sizeof(uint16_t));
++      state->bitset = calloc(BITSET_BYTES(size), 1);
++      state->max = -1;
++      return;
++   }
++   memset((char *)bitset + BITSET_BYTES(state->size), 0,
++          BITSET_BYTES(size) - BITSET_BYTES(state->size));
++   state->arr = arr;
++   state->bitset = bitset;
++   state->size = size;
++}
++
++/* Invalidate exactly the entries that can be stale after the uses of some
++ * SSA value were rewritten to def (and/or had their swizzles changed).
++ *
++ * The fp class of a value is a pure function of the SSA graph below it
++ * (memoized recursion, no depth limit, no phis): a value only reads its own
++ * instruction, its direct sources, and the instruction of a direct source
++ * that it also queries (fneg in nir_alu_srcs_negative_equal()).  Every
++ * queried source is inserted before its user, so the cache satisfies
++ * "cached => all queried sources cached".  After a rewrite only the users of
++ * def changed, so the stale entries are among the users of def and,
++ * transitively, the cached users of stale entries; an uncached value cannot
++ * have a cached dependent.  Removing that forward cone keeps every remaining
++ * entry equal to what a query on an empty cache would compute, which makes
++ * this equivalent to nir_invalidate_fp_analysis_state().
++ */
++void
++nir_invalidate_fp_analysis_uses(nir_fp_analysis_state *state, nir_def *def)
++{
++   fp_analysis_state_grow(state);
++   if (state->max < 0)
++      return;
++
++   nir_def *stack_alloc[64];
++   struct util_dynarray stack;
++   util_dynarray_init_from_stack(&stack, stack_alloc, sizeof(stack_alloc));
++   util_dynarray_append(&stack, def);
++
++   while (stack.size) {
++      nir_def *d = util_dynarray_pop(&stack, nir_def *);
++      nir_foreach_use(use, d) {
++         nir_def *user = nir_instr_def(nir_src_use_instr(use));
++         if (user == NULL || user->index > (unsigned)state->max ||
++             !BITSET_TEST(state->bitset, user->index))
++            continue;
++         BITSET_CLEAR(state->bitset, user->index);
++         util_dynarray_append(&stack, user);
++      }
++   }
++
++   util_dynarray_fini(&stack);
++}
++
+ void
+ nir_free_fp_analysis_state(nir_fp_analysis_state *state)
+ {
+diff --git a/src/compiler/nir/nir_range_analysis.h b/src/compiler/nir/nir_range_analysis.h
+index ed62d7a..ed9707c 100644
+--- a/src/compiler/nir/nir_range_analysis.h
++++ b/src/compiler/nir/nir_range_analysis.h
+@@ -39,6 +39,7 @@ typedef struct {
+ 
+ nir_fp_analysis_state nir_create_fp_analysis_state(nir_function_impl *impl);
+ void nir_invalidate_fp_analysis_state(nir_fp_analysis_state *state);
++void nir_invalidate_fp_analysis_uses(nir_fp_analysis_state *state, nir_def *def);
+ void nir_free_fp_analysis_state(nir_fp_analysis_state *state);
+ 
+ enum fp_class_bit {
+diff --git a/src/compiler/nir/nir_search.c b/src/compiler/nir/nir_search.c
+index b4443cd..cc10650 100644
+--- a/src/compiler/nir/nir_search.c
++++ b/src/compiler/nir/nir_search.c
+@@ -737,6 +737,11 @@ nir_replace_instr(nir_builder *build, nir_alu_instr *instr,
+       nir_algebraic_automaton(nir_def_instr(mov), states, table->pass_op_table);
+    }
+ 
++   /* Only the users of the replacement can have a stale fp class. */
++   nir_invalidate_fp_analysis_uses(search_state->range_ht, val.src.ssa);
++   if (mov)
++      nir_invalidate_fp_analysis_uses(search_state->range_ht, mov);
++
+    /* Recurse through the uses updating the automaton's state. */
+    nir_algebraic_update_automaton(nir_def_instr(val.src.ssa), algebraic_worklist,
+                                   states, table->pass_op_table);
+@@ -828,7 +833,6 @@ nir_algebraic_instr(nir_builder *build, nir_instr *instr,
+           nir_replace_instr(build, alu, state, states, table,
+                             &table->values[xform->search].expression,
+                             &table->values[xform->replace].value, worklist, dead_instrs)) {
+-         nir_invalidate_fp_analysis_state(state->range_ht);
+          if (state->numlsb_ht->entries)
+             _mesa_hash_table_clear(state->numlsb_ht, NULL);
+          return true;
+-- 
+2.43.0
+
