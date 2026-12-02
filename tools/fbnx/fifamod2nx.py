@@ -9,7 +9,7 @@ What a mod changes in assets the Switch game has too, under the same name:
       bundle's manifest gets the new size when it changes. A texture's EBX stays the Switch's (it describes the Switch res/chunk).
 New data goes at the end of the small cas file the game always mounts (facepack2nx.CAS); the bundles of the superbundle .tocs and their
 own chunk tables point there. Not converted (reported): other res types (meshes, sounds...), assets the Switch game does not have, new
-bundles, legacy files (chunkfiles: xml, .big).
+bundles, legacy files (chunkfiles: xml, .big) other than those --legacy picks.
 
   python fifamod2nx.py <analysis folder> <items.zip> <out.zip> <mod.fifamod>... [--base <a mod zip>] [--name "Mod name"] [--no-ebx]
   python fifamod2nx.py --kit <kit.zip> --cas <items.zip> <out.zip> <mod.fifamod>...    (no new extraction: a kit has the ebx, the
@@ -22,6 +22,9 @@ bundles, legacy files (chunkfiles: xml, .big).
   --set EBX@OFF=VAL[,OFF=VAL...]: write float32 values in the game's own ebx (payload offsets), no PC mod needed; e.g. the crowd's
                    level-of-detail distances in content/common/configs/lodgroups/crowd_default_lodgrp (MeshLodGroup: LOD1..5 at
                    0x4c, 0x38, 0x44, 0x3c, 0x5c, cull distance 0x6c, crowd LOD cross-fade 0x48)
+  --legacy REGEX:  (with --kit) the mod's legacy files (chunkfiles) whose name matches, e.g. 'data/avatar/' (the edit screens' JSON): each
+                   one that has a chunk of its own in a collector manifest the kit holds (legacy/chunk/<guid>.bin) is written as that
+                   chunk, and the manifest's entry gets the new sizes; files sharing a chunk with others are reported, not converted
 """
 import argparse, io, os, re, struct, sys, zipfile
 
@@ -136,6 +139,28 @@ class ItemsSource:
                 if f.endswith(".toc") and f != "layout.toc": yield os.path.relpath(os.path.join(dp, f), self.rd).replace(os.sep, "/")
 
 
+def collectors(kit):
+    """the collector manifests a kit holds (legacy/chunk/<guid>.bin, decoded), by legacy file hash: [(manifest GUID, entry offset,
+    chunk GUID, files in that chunk)]. Layout (u32 words): 1 = 80, 3/4 = entry count/offset (0x60), 12 = the chunk GUIDs' offset;
+    an entry is the file's u64 hash, then stored start, stored end, offset in the decoded chunk, size, chunk index"""
+    found, mans = {}, {}
+    for n in kit.z.namelist():
+        mm = re.fullmatch(r"legacy/chunk/([0-9a-f]{32})\.bin", n)
+        if not mm: continue
+        d = kit.z.read(n)
+        if len(d) < 0x60: continue
+        w = struct.unpack_from("<13I", d)
+        if w[1] != 80 or w[4] != 0x60 or w[4] + 28 * w[3] > len(d): continue
+        mans[mm[1]] = d; ents = []
+        for i in range(w[3]):
+            o = 0x60 + 28 * i; ents.append((d[o:o + 8].hex(), o, struct.unpack_from("<I", d, o + 24)[0]))
+        share = {}
+        for _, _, ci in ents: share[ci] = share.get(ci, 0) + 1
+        for h, o, ci in ents:
+            found.setdefault(h, []).append((mm[1], o, d[w[12] + 16 * ci:w[12] + 16 * ci + 16].hex(), share[ci]))
+    return found, mans
+
+
 class KitSource:
     """a Peanuts Nova modding kit (fbkit.Kit): its index, spans (ebx, light res, manifests) and tables.zip; the original cas
     (a kit has no .cas) from --cas"""
@@ -222,6 +247,7 @@ def main():
     ap.add_argument("--pick", default="", help="regex: only the mods' assets whose own name (before --rename) matches")
     ap.add_argument("--rename", action="append", default=[], help="PATTERN=>REPLACEMENT (re.sub) from a mod's names to the game's")
     ap.add_argument("--tocs", default="Patch,Data")
+    ap.add_argument("--legacy", help="(with --kit) regex: the mod's legacy files to convert (their own chunk in a collector manifest)")
     ap.add_argument("--set", action="append", default=[], metavar="EBX@OFF=VAL[,OFF=VAL...]",
                     help="write float32 VAL at payload offset OFF (hex or decimal) of the game's own ebx EBX; repeatable, "
                          "applied after the mods (the ebx keeps its size)")
@@ -256,6 +282,11 @@ def main():
         wanted |= {("ebx", n) for n in crowd}
     src = KitSource(a.kit, wanted, a.cas) if a.kit else ItemsSource(a.analysis, a.items, wanted)
     in_game, game_item, where, rtype, chunk_len = src.in_game, src.game_item, src.where, src.rtype, src.chunk_len
+    legacy = re.compile(a.legacy) if a.legacy else None
+    if legacy:
+        if not a.kit: ap.error("--legacy needs --kit")
+        coll, mans = collectors(src.kit)
+    man_edits = {}   # manifest GUID -> {entry offset: (stored, size, chunk index)}
     absent = "pas dans le kit (type lourd non extrait)" if a.kit else "pas dans items.zip"
 
     # what each mod changes, later mods over earlier ones
@@ -286,6 +317,17 @@ def main():
             report.append((t, "res", n, f"texture {nx['w']}x{nx['h']} ok"))
         for c in mod.chunks:
             if c["id"] in used_chunks: continue
+            if legacy and "legacy" in c and legacy.search(c["legacy"]):
+                locs = coll.get(c["legacy_hash"])
+                if not locs: report.append((t, "legacy", c["legacy"], "absent des manifestes du kit : non converti")); continue
+                if any(l[3] > 1 for l in locs):
+                    report.append((t, "legacy", c["legacy"], f"chunk partagé avec {max(l[3] for l in locs) - 1} autres fichiers : non converti")); continue
+                data = mod.data(c); stored = len(fbblocks.encode_stored(data))
+                for mg, o, g, _ in locs:
+                    chunk_ops[g] = (data, c["legacy"])
+                    ci = struct.unpack_from("<I", mans[mg], o + 24)[0]
+                    man_edits.setdefault(mg, {})[o] = (stored, len(data), ci)
+                report.append((t, "legacy", c["legacy"], f"ok ({len(data)} octets, manifeste {', '.join(l[0][:8] for l in locs)})")); continue
             what = f"fichier legacy {c['legacy']}" if "legacy" in c else "chunk sans texture"
             report.append((t, "chunk", c["id"], what + " : non converti"))
         if a.no_ebx: continue
@@ -302,6 +344,12 @@ def main():
             same = len(pc) == len(sw)
             diff = sum(x != y for x, y in zip(pc, sw)) if same else None
             report.append((t, "ebx", n, f"ebx ok ({'même taille, %d octets changés' % diff if same else '%d -> %d octets' % (len(sw), len(pc))})"))
+
+    for mg, ed in man_edits.items():   # the collector manifests: the new files' sizes (a manifest keeps its own size)
+        b = bytearray(mans[mg])
+        for o, (stored, size, ci) in ed.items(): struct.pack_into("<5I", b, o + 8, 0, stored, 0, size, ci)
+        chunk_ops[mg] = (bytes(b), f"manifeste {mg}")
+        report.append(("--legacy", "chunk", mg, f"manifeste : {len(ed)} entrées"))
 
     # values written in the game's own ebx (after the mods)
     for n, kv in sets:
@@ -364,7 +412,7 @@ def main():
             off, st = put(man); items[0] = (CAS_ID, off, st, items[0][3])
         if hit: tocs[t] = fbtoc.replace_block(toc(t), bi, items); nb += 1
     # the superbundles' own chunk tables
-    n_tab = 0
+    n_tab = 0; tabbed = set()
     for t in src.toc_names():
         if t.split("/")[0] not in tocsel: continue
         d = tocs.get(t) or src.toc(t)
@@ -373,7 +421,9 @@ def main():
         if not hit: continue
         d = bytearray(d)
         for g in hit: fbtoc.set_chunk(d, tab[g], CAS_ID, *placed[("chunk", g)]); n_tab += 1
-        tocs[t] = bytes(d)
+        tocs[t] = bytes(d); tabbed.update(hit)
+    lost = [chunk_ops[g][1] for g in chunk_ops if g not in tabbed and not where.get(("chunk", g))]
+    if lost: raise SystemExit(f"chunks listed nowhere (no bundle, no chunk table): {lost}")
     root = f"{a.name}/romfs/"
     with zipfile.ZipFile(a.out, "w", zipfile.ZIP_DEFLATED) as o:
         o.writestr(root + CAS, bytes(cas))
@@ -381,7 +431,7 @@ def main():
     rep = os.path.splitext(a.out)[0] + "-rapport.tsv"
     with open(rep, "w") as f:
         for r in report: f.write("\t".join(r) + "\n")
-    print(f"{len(chunk_ops)} textures, {len(ebx_ops)} ebx in {nb} bundles; {n_tab} chunk table records; {len(cas) >> 20} MiB cas; "
+    print(f"{len(chunk_ops)} chunks, {len(ebx_ops)} ebx in {nb} bundles; {n_tab} chunk table records; {len(cas) >> 20} MiB cas; "
           f"{len(tocs)} tocs -> {a.out} (report: {rep})")
 
 
