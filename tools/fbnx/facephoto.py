@@ -4,7 +4,7 @@
 The game's face colour texture is an unwrapped face: MediaPipe finds the same 478 landmarks on it as on the photos (facelm.py), so a
 piecewise-affine warp (Delaunay on the texture's landmarks) brings each photo into UV space. The photos are blended by how squarely each
 triangle faces the camera and by resolution, de-lit (their slow lighting replaced by the game texture's, in Lab), specular sheen damped;
-the result replaces the game texture inside the face, keeping EA's eyelids (the eyeballs are separate meshes), nostril detail and pores.
+the result replaces the game texture inside the face (but not under hair over the forehead: the hair mesh draws it), keeping EA's eyelids (the eyeballs are separate meshes), nostril detail and pores.
 Facial hair (darker than the local skin around the mouth and chin) also darkens the specmask, as EA does for the eyebrows.
 
   python facephoto.py <workdir> photo1 [photo2 ...]
@@ -115,8 +115,16 @@ dark = np.clip((skin_level - base - 4) / 12, 0, 1)
 hair = dark * cv2.GaussianBlur(low, (0, 0), 4 * K) * (1 - poly(LIPS_OUT, int(6 * K))) * (wsum > 0.1)
 hair = cv2.GaussianBlur(hair, (0, 0), 1.2 * K)
 
+# ---- hair over the forehead (a fringe, curls): darker than the skin, above the brows -> EA's forehead kept there; the hair is a mesh ----
+fore = np.zeros((R, R), np.float32); fore[:int(U[BROW][:, 1].mean())] = 1
+fore *= 1 - cv2.dilate(browm, np.ones((int(6 * K),) * 2, np.uint8))
+fhair = np.clip((skin_level - base - 3) / 8, 0, 1) * fore * (wsum > 0.1)
+fhair = cv2.dilate(cv2.morphologyEx(fhair, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)), np.ones((int(5 * K),) * 2, np.uint8))
+fhair = np.clip(cv2.GaussianBlur(fhair, (0, 0), 4 * K) * 1.5, 0, 1)
+print('forehead hair kept out of the photo blend:', round(float(fhair[fore > .5].mean()), 3), 'of the forehead')
+
 # ---- composite onto the game texture ----
-alpha = cv2.GaussianBlur(poly(OVAL, -int(10 * K)), (0, 0), 10 * K) * np.clip(cov / 0.3, 0, 1)
+alpha = cv2.GaussianBlur(poly(OVAL, -int(10 * K)), (0, 0), 10 * K) * np.clip(cov / 0.3, 0, 1) * (1 - fhair)
 eyes = np.maximum(poly(EYE_L, int(9 * K)), poly(EYE_R, int(9 * K)))
 eyehole = cv2.GaussianBlur(eyes, (0, 0), 3 * K)
 alpha *= 1 - cv2.GaussianBlur(poly(LIPS_IN, int(2 * K)), (0, 0), 1.5 * K)
@@ -147,6 +155,7 @@ print('specmask skin', sk_v, 'brows', br_v)
 spN = spR * (1 - hair * (1 - br_v / sk_v))
 cv2.imwrite(os.path.join(W, 'new_specmask.png'), (cv2.resize(spN, (512, 512), interpolation=cv2.INTER_AREA) * 255 + .5).astype(np.uint8))
 cv2.imwrite(os.path.join(W, 'dbg_hair.png'), (cv2.resize(hair, (512, 512)) * 255).astype(np.uint8))
+cv2.imwrite(os.path.join(W, 'dbg_fhair.png'), (cv2.resize(fhair, (512, 512)) * 255).astype(np.uint8))
 cv2.imwrite(os.path.join(W, 'dbg_alpha.png'), (cv2.resize(alpha, (512, 512)) * 255).astype(np.uint8))
 for p, warped, w in per:
     cv2.imwrite(os.path.join(W, f'dbg_warp_{p}.png'), cv2.cvtColor((cv2.resize(warped * w[..., None] ** .3, (512, 512)) * 255).astype(np.uint8), cv2.COLOR_RGB2BGR))

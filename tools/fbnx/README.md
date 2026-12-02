@@ -169,5 +169,29 @@ Approche 2D, comme les facemakers « Photoshop » : la forme 3D d'EA et ses chev
    encode (etcpak, mips en lumière linéaire), swizzle, ajoute les chunks au cas commentaryfull et repointe les .toc (tables de chunks + bundles),
    en vérifiant que chaque enregistrement est encore celui du jeu. Sans copie du cas d'origine dans items.zip, il faut `--base` (le mod qu'on remplace).
 
+Les mèches qui tombent sur le front dans les photos sont exclues de la fusion (plus sombres que la peau, au-dessus des sourcils) :
+le front EA reste dessous, c'est le maillage de cheveux qui les dessine.
+
 Limites : pas de nouvelle forme de tête (il faudrait `content/character/createplayer/male_0/basehead_0_mesh`, absent du kit : Data contentlaunchsb.toc
-bundle 10253 / Patch 1537), ni de nouvelle coiffure ; la texture des cheveux peut être recolorée de la même façon (`hair_<id>_0_0_color`, BC3).
+bundle 10253 / Patch 1537). La coiffure, elle, se refait : voir ci-dessous.
+
+## Coupes de cheveux maison (photos → coiffure FC 27 Switch, 02/12/2026)
+
+Comme les facemakers qui partent d'une coiffure existante et la retravaillent (cartes de mèches), on garde la topologie, les UV et le
+wrap GPU d'une coiffure du jeu (le donneur) et on ne déplace que les sommets, mesurés contre les photos.
+
+1. `hairmesh.py <items.zip> <dossier> --all` : lit les MeshSet hair/haircap (LOD, sections, flux SoA, index u16) et dessine les 195
+   coiffures du jeu (face, profil, dos) pour choisir un donneur proche (bouclé, volume rond, côtés courts).
+2. `hairscan.py <items.zip> <id> scan.json photo1 photo2 ... [--weights] [--check scan.jpg]` : chaque photo est ramenée dans le repère
+   de la tête de base du joueur (similitude sur les iris et la bouche, repères `facelm.py`) ; les cheveux (sombres, texturés, collés à
+   la tête, au-dessus des sourcils) donnent, par angle frontal (-100° à 100°), l'épaisseur hors du contour de la tête (97e centile),
+   et la frange (le plus bas des cheveux au milieu du front). Médiane pondérée des photos, symétrisée.
+3. `hairswap.py <analyse> <items.zip> <out.zip> --donor <id> --target <id> --base <mod>.zip --scan scan.json --color R,G,B --preview p.png` :
+   recalage du donneur sur le crâne (ICP affine + champ radial), cartes de barbe du donneur écrasées, épaisseur sculptée direction par
+   direction jusqu'à la silhouette des photos, cartes avant glissées rigidement jusqu'à la frange (jamais à travers le front), LOD1
+   transféré, boîtes englobantes, textures recolorées ; écrit dans le bundle de tête du joueur (Patch et Data).
+4. `hairview.py` : rendu de contrôle (peau de la tête de base, haircap, cartes texturées) sous 4 angles, et superposition aux photos.
+
+Premier cas : Yamal 2026 (cible 277643, donneur 262105 : 6120 sommets, 1476 cartes) : silhouette 9,1 → 2,7 mm RMS des photos,
+frange à 1,767 m mesurée sur le maillage pour 1,766 m sur les photos. Limites : le wrap reste celui du donneur (lié à la tête de base
+commune, donc valable), la densité de mèches est celle du donneur, et le rendu en jeu n'est pas vérifiable ici.
