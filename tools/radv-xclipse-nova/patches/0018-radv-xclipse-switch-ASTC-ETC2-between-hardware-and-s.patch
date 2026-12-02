@@ -1,0 +1,43 @@
+From ef0f580c7ffb290be6af4a5de42d52698ae0e23a Mon Sep 17 00:00:00 2001
+From: nova <nova@localhost>
+Date: Wed, 2 Dec 2026 02:33:27 +0000
+Subject: [PATCH] radv/xclipse: switch ASTC/ETC2 between hardware and shader
+ decode
+
+debug.radv_xclipse_astc 0 / debug.radv_xclipse_etc2 0 (RADV_XCLIPSE_ASTC=0,
+RADV_XCLIPSE_ETC2=0) decode these formats with the compute-shader
+reference decoder instead of the texture unit. The vendor driver uses the
+same texture unit, so a texture artefact seen with both drivers can be
+checked against the reference decode with one setting. Default unchanged
+(hardware decode).
+---
+ src/amd/vulkan/radv_physical_device.c | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index 4e1dc90..a93e60a 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -3261,10 +3261,16 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+                        radv_xclipse_flag("RADV_XCLIPSE_LLC", "radv_xclipse_llc");
+    pdev->xclipse_pbb = ac_xclipse_pbb(&pdev->info);
+    /* The texture unit decodes ASTC and ETC2/EAC in hardware (codes measured, see
+-    * ac_xclipse_astc_img_format() and ac_xclipse_etc2_img_format()), so neither is emulated. */
+-   pdev->xclipse_native_astc = pdev->info.gfx11_shader_core;
++    * ac_xclipse_astc_img_format() and ac_xclipse_etc2_img_format()), so neither is emulated.
++    * debug.radv_xclipse_astc 0 / debug.radv_xclipse_etc2 0 (RADV_XCLIPSE_ASTC=0, RADV_XCLIPSE_ETC2=0)
++    * decode in a compute shader instead (the spec reference decoder, as before the hardware path):
++    * an A/B switch for texture artefacts that appear with the vendor driver too, since both use the
++    * same texture unit. Slower (decode at upload, 4x the memory), so for diagnosis only. */
++   pdev->xclipse_native_astc =
++      pdev->info.gfx11_shader_core && !radv_xclipse_flag_off("RADV_XCLIPSE_ASTC", "radv_xclipse_astc");
+    pdev->emulate_astc = !pdev->xclipse_native_astc;
+-   pdev->xclipse_native_etc2 = pdev->info.gfx11_shader_core;
++   pdev->xclipse_native_etc2 =
++      pdev->info.gfx11_shader_core && !radv_xclipse_flag_off("RADV_XCLIPSE_ETC2", "radv_xclipse_etc2");
+    if (pdev->xclipse_native_etc2)
+       pdev->emulate_etc2 = false;
+ #else
+-- 
+2.43.0
+

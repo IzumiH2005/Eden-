@@ -40,7 +40,7 @@ n'a publié aucune version après la v1.9.0 : Nova part toujours de la dernière
 **v13** fait travailler le compilateur de shaders plus finement, sans changer aucun résultat (section 0 septies) :
 
 - **Moins d'attentes dans le GPU.** Le compilateur choisit ses registres et range ses instructions de façon à
-  éviter les cas où le GPU doit vider son pipeline de calcul. Sur les 156 pipelines de FC 27 compilés sur PC, ces
+  éviter les cas où le GPU doit vider son pipeline de calcul. Sur les 156 pipelines de Witcher 3 (cache Eden) compilés sur PC, ces
   attentes passent de 1355 à 772 (−43 %), les fragment shaders perdent 1,5 % de leurs instructions, et les
   registres utilisés ne changent pas.
 - **Un shader compilé deux fois donne enfin le même code.** Un défaut de Mesa, présent aussi dans la version
@@ -52,8 +52,12 @@ de 26 à 35 % d'instructions en moins par dessin dans le pilote, mesuré sur PC.
 sont identiques octet pour octet à celles de la v13.
 
 **v15** compile les pipelines plus vite, avec un résultat identique (section 0 nonies) : environ 3,5 à 4 % de temps
-de compilation en moins sur 156 pipelines du corpus FC 27, mesuré sur PC. Le code GPU produit est le même, octet
+de compilation en moins sur 156 pipelines du corpus Witcher 3 (cache Eden), mesuré sur PC. Le code GPU produit est le même, octet
 pour octet.
+
+**v16** ajoute un réglage de diagnostic pour les défauts de texture : le décodage ASTC/ETC2 par un shader au lieu
+du matériel (section 0 decies, désactivé par défaut). Les autres pistes étudiées et écartées, avec leurs mesures,
+sont listées dans la même section.
 
 ## 0. Corrections de rendu (actives par défaut)
 
@@ -408,7 +412,7 @@ La v13 apprend à deux étapes du compilateur à éviter ces attentes :
 Seuls le choix des registres et l'ordre des instructions changent : chaque instruction calcule la même valeur,
 l'image est la même.
 
-Mesures sur PC (ACO compile pour un Xclipse 920, wave64, les 156 pipelines enregistrés de FC 27) :
+Mesures sur PC (ACO compile pour un Xclipse 920, wave64, les 156 pipelines du cache Eden de Witcher 3) :
 
 | | v12 | v13 |
 |---|---|---|
@@ -427,7 +431,7 @@ limite (`LIMITER=GPU/US`, section 1). Il reste 729 attentes sur des fonctions tr
 l'instruction qui utilise le résultat suit directement : il n'y a rien à placer entre les deux sans changer
 le calcul.
 
-**Code identique à chaque compilation.** En comparant deux compilations du corpus, un shader de FC 27 sortait
+**Code identique à chaque compilation.** En comparant deux compilations du corpus, un shader de Witcher 3 sortait
 différent à chaque fois. Cause : la fonction de Mesa qui précalcule un échantillonnage de cubemap
 (`cube_amd`) ne fixe pas le numéro de face quand la coordonnée contient un NaN. Le numéro gardait la valeur
 laissée en mémoire (0x55c0, 0x5626, 0x5627 sur trois compilations). Dans un tableau de cubemaps, ce numéro
@@ -488,7 +492,7 @@ Dans les quatre cas, les commandes et les données envoyées au GPU sont **ident
 de la v13, y compris avec `RADV_XCLIPSE_MAPFAST=0`. La mémoire des jeux de descripteurs est identique aussi.
 Dans D, 16 octets de remplissage par descripteur d'image poussé varient d'une exécution à l'autre, dans les deux
 versions. Le pilote d'origine ne les initialise jamais et le GPU ne les lit pas. Avec un remplissage fixe
-(`MALLOC_PERTURB_`), tout est identique. Le compilateur de shaders n'a pas changé : le corpus FC 27 sort
+(`MALLOC_PERTURB_`), tout est identique. Le compilateur de shaders n'a pas changé : le corpus Witcher 3 sort
 identique.
 
 Mesures sur PC (x86, GCC -O3). Instructions du pilote par dessin (callgrind) et temps minimal par dessin :
@@ -552,6 +556,47 @@ Pour un pipeline d'environ 15 ms sur PC, cela fait environ 0,5 ms de moins par c
 peu plus courtes, mais elles ne disparaissent pas. Ce changement ne corrige aucun défaut graphique : le code
 produit est exactement le même. **Pas encore testé sur le téléphone.** Il n'y a pas d'option pour le désactiver,
 parce que le résultat est identique.
+
+## 0 decies. Décodage ASTC/ETC2 par le matériel ou par shader, au choix (v16, matériel par défaut)
+
+Le Xclipse décode l'ASTC et l'ETC2 dans son unité de texture, et le pilote s'en sert par défaut. Le pilote Samsung
+utilise la même unité. Un défaut de texture visible avec les deux pilotes (peau blanche ou sombre de près dans
+The Witcher 3) peut donc venir de ce décodeur matériel. Deux réglages permettent de le vérifier :
+
+```
+adb shell setprop debug.radv_xclipse_astc 0   # ASTC décodé par un shader (décodeur de référence)
+adb shell setprop debug.radv_xclipse_etc2 0   # idem pour ETC2/EAC
+# relancer le jeu ; « setprop ... 1 » ou un téléphone redémarré revient au matériel
+```
+
+- **Le défaut disparaît** : il vient du décodeur matériel du Xclipse. Le format fautif est alors identifié, et on
+  pourra ne contourner que lui.
+- **Le défaut reste** : le décodage n'y est pour rien. Il vient de la traduction des shaders par l'émulateur ou
+  des données du jeu, et pas du pilote.
+
+Avec le décodage par shader, chaque texture est décodée à l'envoi et occupe plus de mémoire. Le chargement est
+plus lent, et les FPS peuvent baisser dans les scènes riches en textures. C'est un outil de diagnostic, pas un
+réglage à garder. Sans réglage, rien ne change par rapport à la v15. **Pas encore testé sur le téléphone.**
+
+### Pistes étudiées pour la v16 et écartées
+
+- **Multiplications « D3D9 » (x·0 = 0).** Eden traduit ce mode des shaders Switch par deux comparaisons, un
+  « ou » et une sélection autour de la multiplication, soit 4 à 5 instructions au lieu d'une (`v_mul_legacy`). Le
+  compilateur sait déjà reconnaître ce motif pour la multiplication. Pour la multiplication-addition, la
+  réécriture changerait le signe d'un zéro, car Eden demande de le conserver. Surtout, le motif n'apparaît que
+  dans **au plus 5 des 316 shaders Witcher 3** (56 comparaisons à zéro en tout) du cache Eden envoyé (le corpus des sections précédentes, mal
+  nommé « FC 27 » jusqu'à la v15). Le gain serait invisible, donc rien n'a été changé.
+- **Lecture par le processeur de la mémoire écrite par le GPU.** Toute la mémoire visible par le CPU est en
+  écriture combinée sur le noyau sgpu (`CONFIG_DRM_SGPU_FORCE_WRITECOMBINE`) : les relectures d'Eden y sont
+  plusieurs fois plus lentes qu'en mémoire cachée. Le noyau permet une mémoire cachée seulement par import d'un
+  dma-buf (`/dev/dma_heap/system`). `USERPTR` est refusé sur ce GPU non cohérent, et `CACHESYNC` ignore la
+  mémoire combinée. Il faudrait alors invalider les caches du CPU à la main après chaque fin de travail du GPU,
+  sur les zones écrites. Un oubli donnerait des données périmées, donc de nouveaux défauts graphiques. Le gain
+  dépend du volume relu par Eden, qui dépend de la précision GPU choisie et ne peut être mesuré que sur le
+  téléphone. Ce n'est pas fait tant que ce volume n'est pas connu.
+- **« CPU 100 % ».** Le pilote n'attend pas en boucle : il dort dans le noyau. La v14 a déjà réduit son travail
+  par dessin. La charge affichée vient surtout de l'émulation du processeur de la Switch, et aucun pilote
+  graphique ne peut l'alléger.
 
 ## 1. Mesurer d'abord : qui limite les FPS ?
 
