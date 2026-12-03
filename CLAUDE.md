@@ -15,3 +15,16 @@ Each crash the user has to test costs them a round trip: three were wasted on th
 is mounted at boot, then appending to a list the game binary-searches.
 
 See tools/fbnx/CLAUDE.md for the facts established so far.
+
+## Facemaking (tools/fbnx/facephoto.py, facetex.py): traced from the photos, not stylised
+
+The bar is a face that looks traced from the user's photos: the skin, the beard, the moustache, the stubble, every mark,
+reproduced zone by zone as the photos show them, not a simplified or "typical" version. Rules that fill a zone (a full goatee,
+a uniform density, a symmetric shape) only fill what no photo shows; where a photo shows the face, the photo decides.
+
+- Before delivering, compare the texture with each warped photo zone by zone (beard: moustache, mouth corners, under the lower
+  lip's sides, soul patch, chin centre/low/sides, jaw, cheeks; face: cheekbones, forehead, marks, under the eyes), each
+  normalised to its own skin level, from the raw warps (dbg_raw_*.png, not dbg_warp_* which are dimmed by their weight).
+  Measure, fix, re-measure: the gaps should be ~0.05, and every pattern the photos show (bare patches, lighter or darker tufts,
+  asymmetries, how the moustache meets the lips) must be visible side by side.
+- Send the user a side-by-side image (photos | before | after) with the build and say what still differs.

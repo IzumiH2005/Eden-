@@ -17,3 +17,9 @@ Read the game before building (see ../../CLAUDE.md). Facts below were read from 
   (installpackage_00/xx), not commentaryfull_eng_us (facepack2nx.CAS, fine for textures, read later).
 - Legacy chunks (collector manifests, chunkfiles) therefore go in a new Patch/NX/superbundlelayout/installpackage_00/cas_03.cas,
   registered in Patch/layout.toc (fifamod2nx --legacy). Peanuts' RomFS overlay serves files the base RomFS lacks (hle_fs.c).
+
+## Facemaking
+- Beard from photos: `--beard=PX --beardref=A,B` (the sharp close-ups) `--beardcov=C`; the close-ups' density replaces the shape
+  rules where they show the face, and the drawn hairs' local tone is brought to theirs (`--beardtone`, per-side skin level).
+  Courtois (Dec 2026): `--beard=30 --beardref=p_14.png,p_13.png --beardcov=.55`.
+- Zone comparison: scratchpad beardcmp.py TEXTURE RAWWARP (dbg_raw_<photo>.png).
