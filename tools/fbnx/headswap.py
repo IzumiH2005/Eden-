@@ -204,6 +204,17 @@ def mesh_shape(h):
     return out
 
 
+def mesh_counts(h):
+    """per LOD, per section: (vertices, triangles).  The bundle's ShaderBlockDepot (draw parameters) and the GPU wrap (12 bytes per
+    LOD0 vertex) are the game's, made for these counts: a MeshSet of other counts must not replace it"""
+    out = []
+    for L in [p for p in struct.unpack_from("<7Q", h, 0x30) if p]:
+        nsec, = struct.unpack_from("<I", h, L + 0x18); sp, = struct.unpack_from("<Q", h, L + 0x1C)
+        out.append(tuple((struct.unpack_from("<I", h, sp + 0x170 * k + 0x3C)[0], struct.unpack_from("<I", h, sp + 0x170 * k + 0x30)[0])
+                         for k in range(nsec)))
+    return out
+
+
 def _fullname(h):
     """the mesh's full name: the last string of the header's name block (after the 'Mesh:..._lodN' ones)"""
     m = list(re.finditer(rb"content/[ -~]+?(?=\0)", bytes(h)))
@@ -298,6 +309,10 @@ def main():
                     if mesh_shape(mod.data(e)) != mesh_shape(game):
                         report.append(f"{base_name}: LODs or materials differ from the donor's, the donor's stays"); continue
                     d, meta = convert_meshset(mod.data(e), bytes.fromhex(e["meta"]), name=_fullname(game))
+                    if mesh_counts(d) != mesh_counts(game):
+                        # Dec 2026: 31 heads shipped like this hung the match's loading (wrap and draw parameters made for the
+                        # donor's counts); hairswap.py fits another hair into the donor's counts instead
+                        report.append(f"{base_name}: vertex/triangle counts differ from the donor's, the donor's stays"); continue
                     new_res[n] = (d, meta); hair_ok.add(base_name.split("_")[0])
                     report.append(f"{base_name}: {r['size']} -> {len(d)} bytes")
                     continue

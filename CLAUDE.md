@@ -27,4 +27,10 @@ a uniform density, a symmetric shape) only fill what no photo shows; where a pho
   normalised to its own skin level, from the raw warps (dbg_raw_*.png, not dbg_warp_* which are dimmed by their weight).
   Measure, fix, re-measure: the gaps should be ~0.05, and every pattern the photos show (bare patches, lighter or darker tufts,
   asymmetries, how the moustache meets the lips) must be visible side by side.
+- Compare on the game's 3D head, not only on the flat texture: render the new texture on the head mesh (the shared base head
+  createplayer/male_0/basehead_0_mesh for topology and UVs, the player's basemesh subsets for positions, his headmorphblenduv0
+  for the UV morph) from the front and 3/4, beside the photos, before delivering. The mesh stretches parts of the UV layout
+  (Courtois, Dec 2026: the texels beside the mouth's corners ~1.7x, a moustache that looked right flat came out too wide in game,
+  one round trip lost). If the base head is not at hand (it is not in the kit), ask the user for it once (Peanuts Extract items)
+  rather than deliver unchecked.
 - Send the user a side-by-side image (photos | before | after) with the build and say what still differs.

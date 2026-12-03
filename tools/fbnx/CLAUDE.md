@@ -28,3 +28,15 @@ Read the game before building (see ../../CLAUDE.md). Facts below were read from 
   user's in-game capture). `--mouthpull=1.7` pulls those texels in. Not read from the mesh: the base head (res 49b156d4,
   createplayer/male_0/basehead_0_mesh, Data installpackage_03 cas_01) is not in the kit nor in items.zip; extracting it would
   give the exact UVs (with the player's headmorphblenduv0 UV morph) instead of this measured factor.
+
+## What a mod may replace (match loading)
+- A MeshSet (hair, haircap) must keep the game's vertex and triangle counts per LOD and section: its bundle's ShaderBlockDepot
+  (res 73312045: draw parameters per section) and its GPU wrap (res f17ddabd: a small header + 12 bytes per LOD0 vertex) are
+  made for them. The 31 heads (Nov-Dec 2026) shipped PC hair of other counts with the donors' wraps (e.g. 5978 vertices against a
+  wrap for 3198): the tout-en-un hung on the match's loading screen. headswap now keeps the donor's hair when counts differ;
+  hairswap pours a hair into the target's counts. Still open: hairswap points the target's wrap at the donor's (Yamal: wrap of
+  ~6120 entries for 6697 vertices).
+- No camera EBX (eSIM BroadcastCam, TV Broadcast, Setpieces): they hung the match's loading (Nov 2026) and came back in the
+  Dec 2 rebuild (rebuild.sh), unvalidated. The grass ebx (TURFSREAL) also hung it; fifamod2nx refuses it.
+- Before shipping a tout-en-un: list what really changed against the game (scratchpad hang/scan.py: toc entries whose cas,
+  offset or size differ, by kind and res type; the 4th field is only the toc's cas-change flag) and check each non-texture item.
