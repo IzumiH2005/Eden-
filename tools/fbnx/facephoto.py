@@ -25,6 +25,7 @@ closed-mouth photo (face < ~300 px wide) EA's lips are kept, recoloured to the p
   --beardref=PHOTO[,PHOTO]  one or more of the photos, a sharp close-up: the beard's density scanned from it (darkness and grain under the skin)
               and its tone: where they show the beard, the drawn beard's local mean (~1.5 texels) is brought to theirs (L against
               their own skin level, per side), so the photos' own pattern (bare patches, lighter soul patch and chin) is kept
+  --mouthpull=M  the texels beside the mouth's corners pulled M times closer to them (the head mesh stretches them; 1 = off)
   --beardtone=T  how much of that tone correction (default 1, 0 off)
   workdir holds the photos and their .lm.npy, color_bc1.png (the game's texture decoded) and its .lm.npy, specmask_bc4.png
   -> new_color.png, new_specmask.png (512x512, for facetex.py) and dbg_*.png"""
@@ -36,6 +37,7 @@ TAPER = next((float(a.split('=')[1]) for a in sys.argv[2:] if a.startswith('--ta
 BEARD = next((float(a.split('=')[1]) for a in sys.argv[2:] if a.startswith('--beard=')), 0)
 BEARDCOV = next((float(a.split('=')[1]) for a in sys.argv[2:] if a.startswith('--beardcov=')), .9)
 BEARDTONE = next((float(a.split('=')[1]) for a in sys.argv[2:] if a.startswith('--beardtone=')), 1.)
+MOUTHPULL = next((float(a.split('=')[1]) for a in sys.argv[2:] if a.startswith('--mouthpull=')), 1.)
 BEARDREF = next((a.split('=', 1)[1].split(',') for a in sys.argv[2:] if a.startswith('--beardref=')), [])
 R = 1024; K = R / 512
 game = cv2.cvtColor(cv2.imread(os.path.join(W, 'color_bc1.png')), cv2.COLOR_BGR2RGB)
@@ -433,8 +435,29 @@ if BEARD > 0 and (hair > .5).any():
         res_lab = res_lab + (lt - lr) * wt
     cv2.imwrite(os.path.join(W, 'dbg_beard.png'), (cv2.resize(np.dstack([D, bcov, Dm]), (512, 512)) * 255).astype(np.uint8))
     print('beard: drawn', n, 'hairs, mean coverage', round(float(bcov[D > .5].mean()), 2), 'skin L', round(sL, 1))
+# --mouthpull=M: the head mesh stretches the texture beside the mouth's corners (measured in game, Courtois: a moustache 12-16
+# texels past the painted corners lands ~1.7x as far out on the face as the mouth's width predicts).  The texels just outside the
+# corners are pulled in, M times closer up to 15 texels out (at 512), back to 1:1 at 60, between the nose's base and the chin; the
+# lips themselves are not moved.  Applied to the colour, the specmask and the normal map alike.
+def mouthpull(img):
+    if MOUTHPULL == 1: return img
+    k = img.shape[0] / R; Ap, Dp = 15 * img.shape[0] / 512, 60 * img.shape[0] / 512
+    cl, cr = U[61, 0] * k, U[291, 0] * k
+    y0, y1, y2 = U[NOSE_BASE][:, 1].mean() * k, U[17, 1] * k + 6 * img.shape[0] / 512, U[152, 1] * k
+    yv, xv = np.mgrid[0:img.shape[0], 0:img.shape[1]].astype(np.float32)
+    wv = np.clip((yv - y0) / (6 * img.shape[0] / 512), 0, 1) * np.clip((y2 - yv) / np.maximum(y2 - y1, 1), 0, 1)
+    src = xv.copy()
+    for c, sg in ((cr, 1), (cl, -1)):
+        d = (xv - c) * sg; m = (d > 0) & (d < Dp)
+        t = np.clip((d[m] - Ap) / (Dp - Ap), 0, 1); t = t * t * (3 - 2 * t)
+        src[m] = c + sg * d[m] * (1 + (MOUTHPULL - 1) * (1 - t))
+    src = xv + wv * (src - xv)
+    return cv2.remap(img, src.astype(np.float32), yv, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+
 res = cv2.cvtColor(res_lab.astype(np.float32), cv2.COLOR_LAB2RGB)
 res512 = cv2.resize(np.clip(res, 0, 1), (512, 512), interpolation=cv2.INTER_AREA)
+res512 = mouthpull(res512.astype(np.float32))
 cv2.imwrite(os.path.join(W, 'new_color.png'), cv2.cvtColor((res512 * 255 + .5).astype(np.uint8), cv2.COLOR_RGB2BGR))
 
 # specmask (one channel): facial hair as dark as the eyebrows are in EA's mask
@@ -444,7 +467,7 @@ sk_v = np.median(spR[skin > .5]); br_v = np.median(spR[browm > .5])
 print('specmask skin', sk_v, 'brows', br_v)
 bm = np.maximum(np.maximum(hair, bext) * (1 - Dm), np.maximum(.55 * Dm, bcov))   # drawn beard: matte on the hairs, a little less between
 spN = spR * (1 - bm * (1 - br_v / sk_v)) * (1 - .3 * taper)
-cv2.imwrite(os.path.join(W, 'new_specmask.png'), (cv2.resize(spN, (512, 512), interpolation=cv2.INTER_AREA) * 255 + .5).astype(np.uint8))
+cv2.imwrite(os.path.join(W, 'new_specmask.png'), (mouthpull(cv2.resize(spN, (512, 512), interpolation=cv2.INTER_AREA).astype(np.float32)) * 255 + .5).astype(np.uint8))
 cv2.imwrite(os.path.join(W, 'dbg_hair.png'), (cv2.resize(hair, (512, 512)) * 255).astype(np.uint8))
 cv2.imwrite(os.path.join(W, 'dbg_fhair.png'), (cv2.resize(fhair, (512, 512)) * 255).astype(np.uint8))
 cv2.imwrite(os.path.join(W, 'dbg_alpha.png'), (cv2.resize(alpha, (512, 512)) * 255).astype(np.uint8))
@@ -475,6 +498,7 @@ if os.path.exists(npath):
     out = np.zeros((512, 512, 3), np.uint8)
     out[..., 2] = np.clip((cv2.resize(nx2, (512, 512), interpolation=cv2.INTER_AREA) + 1) * 127.5 + .5, 0, 255)
     out[..., 1] = np.clip((cv2.resize(ny2, (512, 512), interpolation=cv2.INTER_AREA) + 1) * 127.5 + .5, 0, 255)
+    out = mouthpull(out)
     cv2.imwrite(os.path.join(W, 'new_normal.png'), out)
     print('normal: photo relief added, mean |change|', round(float(np.abs(out[..., 1:].astype(int) - nm[..., 1:3]).mean()), 2))
 print('done')

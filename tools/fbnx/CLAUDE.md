@@ -21,5 +21,10 @@ Read the game before building (see ../../CLAUDE.md). Facts below were read from 
 ## Facemaking
 - Beard from photos: `--beard=PX --beardref=A,B` (the sharp close-ups) `--beardcov=C`; the close-ups' density replaces the shape
   rules where they show the face, and the drawn hairs' local tone is brought to theirs (`--beardtone`, per-side skin level).
-  Courtois (Dec 2026): `--beard=30 --beardref=p_14.png,p_13.png --beardcov=.55`.
+  Courtois (Dec 2026): `--beard=30 --beardref=p_14.png,p_13.png --beardcov=.55 --mouthpull=1.7`.
 - Zone comparison: scratchpad beardcmp.py TEXTURE RAWWARP (dbg_raw_<photo>.png).
+- The head mesh stretches the texture beside the mouth's corners: Courtois v13 (Dec 2026), moustache strips 12-16 texels (512)
+  past the painted lip corners (U[61]/U[291]) landed ~1.7x as far out in game as the mouth's width predicts (measured on the
+  user's in-game capture). `--mouthpull=1.7` pulls those texels in. Not read from the mesh: the base head (res 49b156d4,
+  createplayer/male_0/basehead_0_mesh, Data installpackage_03 cas_01) is not in the kit nor in items.zip; extracting it would
+  give the exact UVs (with the player's headmorphblenduv0 UV morph) instead of this measured factor.
