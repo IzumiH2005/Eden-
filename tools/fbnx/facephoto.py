@@ -20,7 +20,12 @@ closed-mouth photo (face < ~300 px wide) EA's lips are kept, recoloured to the p
               The beard is drawn hair by hair (short curved strokes along its growth, anti-aliased) over the de-bearded skin,
               shaped as a full goatee and moustache over a three-day stubble: dense round the mouth, chin and jaw's front, thinning
               down the jaw to the ears, light stubble on the cheeks up to the sideburns.
-  --beardref=PHOTO  one of the photos, a sharp close-up: the beard's density scanned from it (darkness and grain under the skin)
+  --beardcov=C  the hairs' coverage where the beard is densest (default .9; lower for a beard the skin shows through, matched by
+              measuring the result's tone against the close-up's)
+  --beardref=PHOTO[,PHOTO]  one or more of the photos, a sharp close-up: the beard's density scanned from it (darkness and grain under the skin)
+              and its tone: where they show the beard, the drawn beard's local mean (~1.5 texels) is brought to theirs (L against
+              their own skin level, per side), so the photos' own pattern (bare patches, lighter soul patch and chin) is kept
+  --beardtone=T  how much of that tone correction (default 1, 0 off)
   workdir holds the photos and their .lm.npy, color_bc1.png (the game's texture decoded) and its .lm.npy, specmask_bc4.png
   -> new_color.png, new_specmask.png (512x512, for facetex.py) and dbg_*.png"""
 import sys, os, numpy as np, cv2
@@ -29,7 +34,9 @@ from scipy.spatial import Delaunay
 W = sys.argv[1]; photos = [a for a in sys.argv[2:] if not a.startswith('--')]
 TAPER = next((float(a.split('=')[1]) for a in sys.argv[2:] if a.startswith('--taper=')), 0)
 BEARD = next((float(a.split('=')[1]) for a in sys.argv[2:] if a.startswith('--beard=')), 0)
-BEARDREF = next((a.split('=', 1)[1] for a in sys.argv[2:] if a.startswith('--beardref=')), None)
+BEARDCOV = next((float(a.split('=')[1]) for a in sys.argv[2:] if a.startswith('--beardcov=')), .9)
+BEARDTONE = next((float(a.split('=')[1]) for a in sys.argv[2:] if a.startswith('--beardtone=')), 1.)
+BEARDREF = next((a.split('=', 1)[1].split(',') for a in sys.argv[2:] if a.startswith('--beardref=')), [])
 R = 1024; K = R / 512
 game = cv2.cvtColor(cv2.imread(os.path.join(W, 'color_bc1.png')), cv2.COLOR_BGR2RGB)
 gameR = cv2.resize(game, (R, R), interpolation=cv2.INTER_CUBIC).astype(np.float32) / 255
@@ -292,9 +299,14 @@ if BEARD > 0 and (hair > .5).any():
     D = np.clip(cv2.GaussianBlur(D, (0, 0), 1 * K), 0, 1)
     # --beardref=PHOTO: a sharp close-up, the beard's density scanned from it (each texel's darkness under its own skin level,
     # its own lighting): dense moustache and chin, light stubble on the cheeks, as they are.  Where it has no pixels: the above
-    ref = [(wp, w) for pp, wp, w, _ in per if pp == BEARDREF]
-    if ref:
-        wp, wr = ref[0]; Lr = lab(wp)[..., 0]; vr = ((wr > .05) & (wp.sum(-1) > 0)).astype(np.float32)
+    # several close-ups (--beardref=A,B): their scans averaged where each has pixels.  Where they cover the face the beard is
+    # theirs alone: the shape rules below only fill what no close-up shows (a rule's minimum there would bury the photos' own
+    # pattern: the bare skin under the lower lip's sides, the lighter chin centre)
+    ref = [(wp, w) for pp, wp, w, _ in per if pp in BEARDREF]
+    Dsum = np.zeros((R, R), np.float32); Vsum = np.zeros((R, R), np.float32); vb = None
+    Tsum = np.zeros((R, R, 3), np.float32)   # the close-ups' own beard tone (L relative to their skin level, colour)
+    for wp, wr in ref:
+        Lr = lab(wp)[..., 0]; vr = ((wr > .05) & (wp.sum(-1) > 0)).astype(np.float32)
         fm = fit * vr * (yy < U[NOSE_BASE][:, 1].mean())   # its skin: the upper face (cheekbones, forehead), no beard there
         lvl = np.full((R, R), np.median(Lr[fm > .5]), np.float32)   # a polynomial fit extrapolates wildly down to the chin
         # the beard: darker than the skin (moustache, mouth, chin), or grainier (the jaw's hair on lit skin); a ~160 px face shows
@@ -307,10 +319,15 @@ if BEARD > 0 and (hair > .5).any():
         Dref[yy < U[NOSE_BASE][:, 1].mean() - 2 * K] *= 0      # no beard above the nose's base but the cheeks' stubble
         Dref = cv2.GaussianBlur(Dref, (0, 0), 1 * K) / np.maximum(cv2.GaussianBlur(vr, (0, 0), 1 * K), 1e-3)
         Dref *= 1 - cv2.GaussianBlur(lipsz, (0, 0), 1 * K)
-        vb = cv2.GaussianBlur(cv2.erode(vr, np.ones((int(6 * K),) * 2, np.uint8)), (0, 0), 3 * K)
-        D = Dref * vb + D * (1 - vb)
-        cv2.imwrite(os.path.join(W, 'dbg_beardref.png'), (cv2.resize(np.clip(Dref, 0, 1), (512, 512)) * 255).astype(np.uint8))
-        print('beard density scanned from', BEARDREF)
+        vbi = cv2.GaussianBlur(cv2.erode(vr, np.ones((int(6 * K),) * 2, np.uint8)), (0, 0), 3 * K)
+        Dsum += Dref * vbi; Vsum += vbi
+        tl = lab(wp).astype(np.float32); tl[..., 0] /= lvl
+        Tsum += np.nan_to_num(tl) * vbi[..., None]
+    if ref:
+        Dref = Dsum / np.maximum(Vsum, 1e-3); vb = np.clip(Vsum, 0, 1)
+        Tref = Tsum / np.maximum(Vsum, 1e-3)[..., None]
+        cv2.imwrite(os.path.join(W, 'dbg_beardref.png'), (cv2.resize(np.clip(Dref * vb, 0, 1), (512, 512)) * 255).astype(np.uint8))
+        print('beard density scanned from', ', '.join(BEARDREF))
     # the beard's shape (a full goatee and moustache over a three-day stubble): dense round the mouth, the chin and the jaw's
     # front (to about the pupils' lines); past it, down the jaw to the ears, thinning (lighter higher up); the cheeks and up to
     # the sideburns only a light stubble, a little thicker towards the jaw, none on the cheekbones
@@ -337,6 +354,7 @@ if BEARD > 0 and (hair > .5).any():
                           * (yy > U[c, 1] - 1 * K) * (yy < (U[17, 1] + chin_y) / 2 + 6 * K))
     desc = cv2.GaussianBlur(desc.astype(np.float32), (0, 0), 1.2 * K) * (1 - poly(LIPS_OUT))
     D = np.maximum(D, .85 * desc)
+    if vb is not None: D = Dref * vb + D * (1 - vb)   # the close-ups' own beard where they show it
     Dm = np.clip(D * 1.6, 0, 1)
     rng = np.random.default_rng(23)
     # skin under the beard
@@ -351,10 +369,13 @@ if BEARD > 0 and (hair > .5).any():
     under[..., 0] -= 10 * D; under[..., 1:] *= (1 - .55 * np.clip(D * 3, 0, 1))[..., None]
     speck = cv2.GaussianBlur((rng.random((R, R)) < .22 * D).astype(np.float32), (0, 0), .45 * K)
     under[..., 0] -= 14 * speck * D
-    res_lab = res_lab * (1 - Dm[..., None]) + under * Dm[..., None]
+    # the whole beard zone gets that skin, not only its dense part: where the beard is sparse the photos' blurred beard would show
+    # as brown smears between the few hairs
+    bz = np.maximum(Dm, np.clip(cv2.GaussianBlur((D > .05).astype(np.float32), (0, 0), 2 * K) * 1.5, 0, 1))
+    res_lab = res_lab * (1 - bz[..., None]) + under * bz[..., None]
     # strokes: number per 512 texel from the coverage wanted, clumped (low-frequency density noise)
     clump = cv2.GaussianBlur(rng.random((R, R)).astype(np.float32), (0, 0), 1.5 * K); clump = (clump - clump.mean()) / clump.std()
-    lam = -np.log(1 - .9 * np.clip(D, 0, .999)) / 1.0 * np.clip(1 + .35 * clump, .2, 2)
+    lam = -np.log(1 - BEARDCOV * np.clip(D, 0, .999)) / 1.0 * np.clip(1 + .35 * clump, .2, 2)
     n = int(lam.sum() / K / K); p = (lam / lam.sum()).ravel()
     idx = rng.choice(R * R, n, p=p)
     py = idx // R + rng.random(n); px = idx % R + rng.random(n)
@@ -391,6 +412,25 @@ if BEARD > 0 and (hair > .5).any():
     hcol = cv2.resize(colc, (R, R), interpolation=cv2.INTER_AREA) / np.maximum(bcov / .93, 1e-3)[..., None]
     bcov *= 1 - cv2.GaussianBlur(poly(LIPS_OUT, -int(1 * K)), (0, 0), 1 * K)
     res_lab = res_lab * (1 - bcov[..., None]) + hcol * bcov[..., None]
+    # the photos' own beard pattern, as it is: where the close-ups show the beard, the drawn beard's tone at the hairs' scale
+    # (its local mean over ~1.5 texels) is brought to theirs (L against their own skin level, carried to this skin's; their
+    # colour); the strokes keep the grain, the photos give the pattern (bare crescents, light soul patch, warm chin centre)
+    if vb is not None and BEARDTONE > 0:
+        # carried to this texture's own skin level: both measured on the same texels (the upper face the close-ups show)
+        mU = (fit > .5) & (yy < U[NOSE_BASE][:, 1].mean()) & (vb > .5)
+        # per side (the texture's skin level and the photos' lighting differ left and right): the ratio's median on each
+        # cheekbone, the nose left out (EA's nostrils and the photos' differ), blended across the face's middle
+        mU &= np.abs(xx - cx) > .12 * fw
+        rq = res_lab[..., 0] / np.maximum(Tref[..., 0], 1e-3)
+        rl = float(np.median(rq[mU & (xx < cx)])); rr = float(np.median(rq[mU & (xx > cx)]))
+        t = np.clip((xx - cx) / (.25 * fw) * .5 + .5, 0, 1); rU = rl * (1 - t) + rr * t
+        tgt = Tref.copy(); tgt[..., 0] *= rU
+        wt = (vb * np.clip(cv2.GaussianBlur((D > .03).astype(np.float32), (0, 0), 2 * K) * 1.5, 0, 1)
+              * (1 - cv2.GaussianBlur(poly(LIPS_OUT, int(4 * K)), (0, 0), 1.5 * K)) * BEARDTONE)[..., None]   # EA's lips are wider: the photos' lips and their lit rim would land on skin
+        sg = 1.5 * K; gw = cv2.GaussianBlur(vb, (0, 0), sg)[..., None] + 1e-3
+        lt = cv2.GaussianBlur(tgt * vb[..., None], (0, 0), sg) / gw
+        lr = cv2.GaussianBlur(res_lab.astype(np.float32) * vb[..., None], (0, 0), sg) / gw
+        res_lab = res_lab + (lt - lr) * wt
     cv2.imwrite(os.path.join(W, 'dbg_beard.png'), (cv2.resize(np.dstack([D, bcov, Dm]), (512, 512)) * 255).astype(np.uint8))
     print('beard: drawn', n, 'hairs, mean coverage', round(float(bcov[D > .5].mean()), 2), 'skin L', round(sL, 1))
 res = cv2.cvtColor(res_lab.astype(np.float32), cv2.COLOR_LAB2RGB)
@@ -410,6 +450,7 @@ cv2.imwrite(os.path.join(W, 'dbg_fhair.png'), (cv2.resize(fhair, (512, 512)) * 2
 cv2.imwrite(os.path.join(W, 'dbg_alpha.png'), (cv2.resize(alpha, (512, 512)) * 255).astype(np.uint8))
 for p, warped, w, _ in per:
     cv2.imwrite(os.path.join(W, f'dbg_warp_{p}.png'), cv2.cvtColor((cv2.resize(warped * w[..., None] ** .3, (512, 512)) * 255).astype(np.uint8), cv2.COLOR_RGB2BGR))
+    cv2.imwrite(os.path.join(W, f'dbg_raw_{p}.png'), cv2.cvtColor((cv2.resize(np.clip(warped, 0, 1), (512, 512), interpolation=cv2.INTER_AREA) * 255).astype(np.uint8), cv2.COLOR_RGB2BGR))
 
 # normal map (BC5: R = x, G = y; EA's convention measured on its own map: R ~ -dh/dx, G ~ +dh/dy, h the height, dark = deeper):
 # the photo's fine relief (lip creases, moustache and brow hairs, nostril rims) added over EA's map where the photo replaced the colour
